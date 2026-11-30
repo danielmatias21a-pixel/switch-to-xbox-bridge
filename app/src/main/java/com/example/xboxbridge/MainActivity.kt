@@ -10,6 +10,7 @@ import android.view.InputDevice
 import android.view.KeyEvent
 import android.view.MotionEvent
 import android.widget.Button
+import android.widget.ScrollView
 import android.widget.TextView
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
@@ -23,19 +24,31 @@ class MainActivity : AppCompatActivity() {
 
     private lateinit var statusText: TextView
     private lateinit var controllerText: TextView
+    private lateinit var logText: TextView
+    private lateinit var logScroll: ScrollView
 
     private val report = GamepadReport()
     private var lastControllerId = -1
 
     private val permissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
-    ) { onPermissionsResult() }
+    ) { results ->
+        HidBridgeService.appendLog(
+            "Permisos: " + results.entries.joinToString { "${it.key.substringAfterLast('.')}=${if (it.value) "OK" else "DENEGADO"}" }
+        )
+        refreshUi()
+        onPermissionsResult()
+    }
 
     private val discoverableLauncher = registerForActivityResult(
         ActivityResultContracts.StartActivityForResult()
     ) { result ->
         // resultCode = segundos de visibilidad concedidos, o RESULT_CANCELED (0).
-        if (result.resultCode <= 0) statusText.text = "No se activó la visibilidad Bluetooth."
+        HidBridgeService.appendLog(
+            if (result.resultCode > 0) "Visibilidad concedida: ${result.resultCode} s"
+            else "Visibilidad Bluetooth rechazada/cancelada"
+        )
+        refreshUi()
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -43,49 +56,56 @@ class MainActivity : AppCompatActivity() {
         setContentView(R.layout.activity_main)
         statusText = findViewById(R.id.statusText)
         controllerText = findViewById(R.id.controllerText)
+        logText = findViewById(R.id.logText)
+        logScroll = findViewById(R.id.logScroll)
         findViewById<Button>(R.id.discoverableButton).setOnClickListener { requestDiscoverable() }
+        findViewById<Button>(R.id.restartButton).setOnClickListener { restartBridge() }
         findViewById<Button>(R.id.stopButton).setOnClickListener {
             stopService(Intent(this, HidBridgeService::class.java))
             finish()
         }
 
-        val missing = requiredPermissions().filter {
-            ContextCompat.checkSelfPermission(this, it) != PackageManager.PERMISSION_GRANTED
-        }
+        val missing = requiredPermissions().filterNot { hasPermission(it) }
         if (missing.isEmpty()) startBridge() else permissionLauncher.launch(missing.toTypedArray())
     }
 
     override fun onStart() {
         super.onStart()
-        statusText.text = HidBridgeService.lastStatus
-        HidBridgeService.statusListener = { statusText.text = it }
+        HidBridgeService.uiListener = { refreshUi() }
+        refreshUi()
     }
 
     override fun onStop() {
-        HidBridgeService.statusListener = null
+        HidBridgeService.uiListener = null
         super.onStop()
     }
 
     override fun onDestroy() {
-        // Si el usuario cierra la app (no una simple recreación por rotación),
-        // paramos el servicio: su onDestroy() llama a unregisterApp() y después
-        // closeProfileProxy(), lo que además devuelve al teléfono el rol HID Host.
+        // Si el usuario cierra la app (no una simple recreación), paramos el
+        // servicio: su onDestroy() llama a unregisterApp() y luego closeProfileProxy(),
+        // lo que además devuelve al teléfono el rol HID Host.
         if (isFinishing) stopService(Intent(this, HidBridgeService::class.java))
         super.onDestroy()
+    }
+
+    private fun refreshUi() {
+        statusText.text = HidBridgeService.lastStatus
+        logText.text = HidBridgeService.logText()
+        logScroll.post { logScroll.fullScroll(ScrollView.FOCUS_DOWN) }
     }
 
     // ---------------------------------------------------------------- permisos / arranque
 
     private fun requiredPermissions(): List<String> {
         val list = mutableListOf<String>()
-        // En Android < 12 BLUETOOTH_CONNECT no existe: pedirlo devolvía siempre
-        // "denegado" y la app nunca arrancaba en esos teléfonos.
+        // En Android < 12 estos permisos no existen (pedirlos devuelve "denegado").
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-            list += Manifest.permission.BLUETOOTH_CONNECT
-            list += Manifest.permission.BLUETOOTH_ADVERTISE // para ACTION_REQUEST_DISCOVERABLE
+            list += Manifest.permission.BLUETOOTH_CONNECT   // registerApp(), connect(), sendReport()
+            list += Manifest.permission.BLUETOOTH_ADVERTISE // ACTION_REQUEST_DISCOVERABLE
+            list += Manifest.permission.BLUETOOTH_SCAN      // solo diagnóstico: leer el modo de escaneo
         }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            list += Manifest.permission.POST_NOTIFICATIONS // notificación del servicio (opcional)
+            list += Manifest.permission.POST_NOTIFICATIONS  // notificación del servicio (opcional)
         }
         return list
     }
@@ -97,20 +117,29 @@ class MainActivity : AppCompatActivity() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
             !hasPermission(Manifest.permission.BLUETOOTH_CONNECT)
         ) {
-            statusText.text = "Se necesita el permiso de Bluetooth (dispositivos cercanos)."
+            statusText.text = "Se necesita el permiso \"Dispositivos cercanos\" para continuar."
             return
         }
-        startBridge()
+        if (HidBridgeService.instance == null) startBridge()
     }
 
     private fun startBridge() {
+        HidBridgeService.appendLog("Arrancando servicio del puente...")
         ContextCompat.startForegroundService(this, Intent(this, HidBridgeService::class.java))
+    }
+
+    private fun restartBridge() {
+        HidBridgeService.appendLog("Reinicio manual del puente")
+        stopService(Intent(this, HidBridgeService::class.java))
+        // Damos tiempo al stack a terminar unregisterApp() (que reactiva el HID Host
+        // de forma asíncrona) antes de volver a registrar.
+        statusText.postDelayed({ startBridge() }, 1500)
     }
 
     /**
      * Hace visible el teléfono SIN salir de la app (diálogo del sistema). Si en
      * vez de esto el usuario va a Ajustes > Bluetooth, nuestra app pasa a segundo
-     * plano y Android puede anular el registro HID justo cuando la TV conecta.
+     * plano.
      */
     private fun requestDiscoverable() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
@@ -118,6 +147,11 @@ class MainActivity : AppCompatActivity() {
         ) {
             permissionLauncher.launch(arrayOf(Manifest.permission.BLUETOOTH_ADVERTISE))
             return
+        }
+        if (HidBridgeService.instance?.isRegistered() != true) {
+            HidBridgeService.appendLog(
+                "AVISO: haciendo visible SIN el perfil HID registrado; la TV no verá un mando."
+            )
         }
         discoverableLauncher.launch(
             Intent(BluetoothAdapter.ACTION_REQUEST_DISCOVERABLE)
@@ -136,7 +170,7 @@ class MainActivity : AppCompatActivity() {
     private fun showController(device: InputDevice) {
         if (device.id == lastControllerId) return
         lastControllerId = device.id
-        controllerText.text = "Mando: %s (VID %04X / PID %04X)".format(
+        controllerText.text = "Mando físico: %s (VID %04X / PID %04X)".format(
             device.name, device.vendorId, device.productId
         )
     }
