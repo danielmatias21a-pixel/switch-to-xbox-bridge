@@ -1,0 +1,787 @@
+#!/usr/bin/env python3
+"""
+Servicio de Switch to Xbox Bridge (corre como root via systemd).
+
+Switch Pro Controller (USB, evdev) -> mando Xbox Bluetooth emulado -> TV.
+La app grafica (gui.py) lo controla por un socket Unix con mensajes JSON.
+"""
+import collections
+import grp
+import json
+import os
+import queue
+import re
+import select
+import signal
+import socket
+import statistics
+import subprocess
+import sys
+import threading
+import time
+
+import dbus
+import evdev
+from evdev import ecodes as ec
+from evdev import ff
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from common import (CONFIG_PATH, DEFAULT_CONFIG, SOCKET_PATH,  # noqa: E402
+                    XBOX_BUTTON_BITS)
+
+PSM_CTRL = 0x11
+PSM_INTR = 0x13
+PROFILE_PATH = "/switch_to_xbox/hid"
+HID_UUID = "00001124-0000-1000-8000-00805f9b34fb"
+DROPIN = "/etc/systemd/system/bluetooth.service.d/xbox-bridge.conf"
+BT_CONF = "/etc/bluetooth/xbox-bridge.conf"
+
+BT_CONF_TEXT = """[General]
+Name = Xbox Wireless Controller
+Class = 0x000508
+DeviceID = usb:045E:02FD:0903
+DiscoverableTimeout = 0
+AlwaysPairable = true
+JustWorksRepairing = always
+ControllerMode = bredr
+[Policy]
+AutoEnable = true
+"""
+DROPIN_TEXT = """[Service]
+ExecStart=
+ExecStart=/usr/libexec/bluetooth/bluetoothd --noplugin=input -f /etc/bluetooth/xbox-bridge.conf
+"""
+
+# Descriptor HID estilo Xbox One S Bluetooth (report 1 = 15 bytes de entrada,
+# report 3 = 8 bytes de salida para vibracion).
+REPORT_DESCRIPTOR = bytes([
+    0x05, 0x01, 0x09, 0x05, 0xA1, 0x01, 0x85, 0x01,
+    0x09, 0x01, 0xA1, 0x00, 0x09, 0x30, 0x09, 0x31,
+    0x15, 0x00, 0x27, 0xFF, 0xFF, 0x00, 0x00, 0x95, 0x02, 0x75, 0x10, 0x81, 0x02, 0xC0,
+    0x09, 0x01, 0xA1, 0x00, 0x09, 0x32, 0x09, 0x35,
+    0x15, 0x00, 0x27, 0xFF, 0xFF, 0x00, 0x00, 0x95, 0x02, 0x75, 0x10, 0x81, 0x02, 0xC0,
+    0x05, 0x02, 0x09, 0xC5, 0x15, 0x00, 0x26, 0xFF, 0x03, 0x95, 0x01, 0x75, 0x0A, 0x81, 0x02,
+    0x15, 0x00, 0x25, 0x00, 0x75, 0x06, 0x95, 0x01, 0x81, 0x03,
+    0x05, 0x02, 0x09, 0xC4, 0x15, 0x00, 0x26, 0xFF, 0x03, 0x95, 0x01, 0x75, 0x0A, 0x81, 0x02,
+    0x15, 0x00, 0x25, 0x00, 0x75, 0x06, 0x95, 0x01, 0x81, 0x03,
+    0x05, 0x01, 0x09, 0x39, 0x15, 0x01, 0x25, 0x08, 0x35, 0x00, 0x46, 0x3B, 0x01,
+    0x66, 0x14, 0x00, 0x75, 0x04, 0x95, 0x01, 0x81, 0x42,
+    0x75, 0x04, 0x95, 0x01, 0x15, 0x00, 0x25, 0x00, 0x35, 0x00, 0x45, 0x00, 0x65, 0x00, 0x81, 0x03,
+    0x05, 0x09, 0x19, 0x01, 0x29, 0x10, 0x15, 0x00, 0x25, 0x01, 0x75, 0x01, 0x95, 0x10, 0x81, 0x02,
+    0x06, 0x00, 0xFF, 0x09, 0x01, 0x85, 0x03, 0x15, 0x00, 0x26, 0xFF, 0x00,
+    0x75, 0x08, 0x95, 0x08, 0x91, 0x02,
+    0xC0,
+])
+
+SDP_RECORD = f"""<?xml version="1.0" encoding="UTF-8" ?>
+<record>
+  <attribute id="0x0001"><sequence><uuid value="0x1124"/></sequence></attribute>
+  <attribute id="0x0004"><sequence>
+    <sequence><uuid value="0x0100"/><uint16 value="0x{PSM_CTRL:04x}"/></sequence>
+    <sequence><uuid value="0x0011"/></sequence>
+  </sequence></attribute>
+  <attribute id="0x0005"><sequence><uuid value="0x1002"/></sequence></attribute>
+  <attribute id="0x0006"><sequence>
+    <uint16 value="0x656e"/><uint16 value="0x006a"/><uint16 value="0x0100"/>
+  </sequence></attribute>
+  <attribute id="0x0009"><sequence>
+    <sequence><uuid value="0x1124"/><uint16 value="0x0101"/></sequence>
+  </sequence></attribute>
+  <attribute id="0x000d"><sequence><sequence>
+    <sequence><uuid value="0x0100"/><uint16 value="0x{PSM_INTR:04x}"/></sequence>
+    <sequence><uuid value="0x0011"/></sequence>
+  </sequence></sequence></attribute>
+  <attribute id="0x0100"><text value="Xbox Wireless Controller"/></attribute>
+  <attribute id="0x0101"><text value="Game Controller"/></attribute>
+  <attribute id="0x0102"><text value="Microsoft"/></attribute>
+  <attribute id="0x0201"><uint16 value="0x0111"/></attribute>
+  <attribute id="0x0202"><uint8 value="0x08"/></attribute>
+  <attribute id="0x0203"><uint8 value="0x00"/></attribute>
+  <attribute id="0x0204"><boolean value="true"/></attribute>
+  <attribute id="0x0205"><boolean value="true"/></attribute>
+  <attribute id="0x0206"><sequence><sequence>
+    <uint8 value="0x22"/><text encoding="hex" value="{REPORT_DESCRIPTOR.hex()}"/>
+  </sequence></sequence></attribute>
+  <attribute id="0x0207"><sequence><sequence>
+    <uint16 value="0x0409"/><uint16 value="0x0100"/>
+  </sequence></sequence></attribute>
+  <attribute id="0x020b"><uint16 value="0x0100"/></attribute>
+  <attribute id="0x020c"><uint16 value="0x0c80"/></attribute>
+  <attribute id="0x020d"><boolean value="false"/></attribute>
+  <attribute id="0x020e"><boolean value="false"/></attribute>
+</record>
+"""
+
+HAT_TABLE = {(0, -1): 1, (1, -1): 2, (1, 0): 3, (1, 1): 4,
+             (0, 1): 5, (-1, 1): 6, (-1, 0): 7, (-1, -1): 8}
+
+
+def code_name(code):
+    """Nombre canonico de un boton evdev (p.ej. 304 -> 'BTN_SOUTH')."""
+    name = ec.BTN.get(code) or ec.KEY.get(code)
+    if isinstance(name, (list, tuple)):
+        for n in name:  # preferimos nombres posicionales
+            if n in ("BTN_SOUTH", "BTN_EAST", "BTN_NORTH", "BTN_WEST"):
+                return n
+        return name[0]
+    return name
+
+
+class PadState:
+    def __init__(self):
+        self.axes = {ec.ABS_X: 0, ec.ABS_Y: 0, ec.ABS_RX: 0, ec.ABS_RY: 0}
+        self.hat_x = self.hat_y = 0
+        self.pressed = set()
+
+    def update(self, e):
+        if e.type == ec.EV_KEY:
+            name = code_name(e.code)
+            if e.value:
+                self.pressed.add(name)
+            else:
+                self.pressed.discard(name)
+            return True
+        if e.type == ec.EV_ABS:
+            if e.code in self.axes:
+                self.axes[e.code] = e.value
+            elif e.code == ec.ABS_HAT0X:
+                self.hat_x = e.value
+            elif e.code == ec.ABS_HAT0Y:
+                self.hat_y = e.value
+            else:
+                return False
+            return True
+        return False
+
+    def report(self, mapping):
+        buttons, lt, rt = 0, False, False
+        for src in self.pressed:
+            target = mapping.get(src, "NONE")
+            if target in XBOX_BUTTON_BITS:
+                buttons |= 1 << (XBOX_BUTTON_BITS[target] - 1)
+            elif target == "LT":
+                lt = True
+            elif target == "RT":
+                rt = True
+        r = bytearray()
+        for code in (ec.ABS_X, ec.ABS_Y, ec.ABS_RX, ec.ABS_RY):
+            r += max(0, min(65535, self.axes[code] + 32768)).to_bytes(2, "little")
+        r += (1023 if lt else 0).to_bytes(2, "little")
+        r += (1023 if rt else 0).to_bytes(2, "little")
+        r.append(HAT_TABLE.get((self.hat_x, self.hat_y), 0))
+        r += buttons.to_bytes(2, "little")
+        return bytes(r)
+
+
+class Bridge:
+    def __init__(self):
+        self.cfg = self.load_config()
+        self.logs = collections.deque(maxlen=200)
+        self.state = PadState()
+        self.active = False
+        self.bus = None
+        self.agent = None
+        self.ctrl_srv = self.intr_srv = None
+        self.ctrl = self.intr = None
+        self.host_addr = None
+        self.pad = None
+        self.pad_rescan_at = 0
+        self.ff_id = None
+        self.pairing_until = 0
+        self.connecting = False
+        self.reconnect_tries = 0
+        self.next_reconnect = 0
+        self.results = queue.Queue()
+        self.wake_r, self.wake_w = os.pipe()
+        os.set_blocking(self.wake_r, False)
+        self.running = True
+        # Latencia
+        self.lat_bridge = collections.deque(maxlen=300)   # ms: evento USB -> enviado
+        self.pad_syn_times = collections.deque(maxlen=120)
+        self.bt_rtt = collections.deque(maxlen=10)        # ms: ida y vuelta Bluetooth
+        self.sent_times = collections.deque(maxlen=500)
+        self.last_rumble = None
+        self.ipc = self.open_ipc()
+
+    # ---------------------------------------------------------------- utilidades
+    def log(self, *a):
+        line = time.strftime("%H:%M:%S ") + " ".join(str(x) for x in a)
+        self.logs.append(line)
+        print(line, flush=True)
+
+    def load_config(self):
+        cfg = json.loads(json.dumps(DEFAULT_CONFIG))
+        try:
+            with open(CONFIG_PATH) as f:
+                saved = json.load(f)
+            cfg.update(saved)
+            cfg["mapping"] = dict(DEFAULT_CONFIG["mapping"], **saved.get("mapping", {}))
+        except (OSError, ValueError):
+            pass
+        return cfg
+
+    def save_config(self):
+        os.makedirs(os.path.dirname(CONFIG_PATH), exist_ok=True)
+        tmp = CONFIG_PATH + ".tmp"
+        with open(tmp, "w") as f:
+            json.dump(self.cfg, f, indent=2)
+        os.replace(tmp, CONFIG_PATH)
+
+    def wake(self):
+        try:
+            os.write(self.wake_w, b"x")
+        except OSError:
+            pass
+
+    def open_ipc(self):
+        os.makedirs(os.path.dirname(SOCKET_PATH), exist_ok=True)
+        try:
+            os.unlink(SOCKET_PATH)
+        except FileNotFoundError:
+            pass
+        s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        s.bind(SOCKET_PATH)
+        mode = 0o666
+        if self.cfg.get("gui_group"):
+            try:
+                os.chown(SOCKET_PATH, 0, grp.getgrnam(self.cfg["gui_group"]).gr_gid)
+                mode = 0o660
+            except KeyError:
+                pass
+        os.chmod(SOCKET_PATH, mode)
+        s.listen(8)
+        return s
+
+    # ---------------------------------------------------------------- Bluetooth
+    def adapter_props(self):
+        adapter = self.bus.get_object("org.bluez", "/org/bluez/hci0")
+        return dbus.Interface(adapter, "org.freedesktop.DBus.Properties")
+
+    def write_if_changed(self, path, text):
+        try:
+            with open(path) as f:
+                if f.read() == text:
+                    return False
+        except OSError:
+            pass
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w") as f:
+            f.write(text)
+        return True
+
+    def activate(self):
+        if self.active:
+            return
+        self.log("Activando modo mando...")
+        changed = self.write_if_changed(BT_CONF, BT_CONF_TEXT)
+        changed |= self.write_if_changed(DROPIN, DROPIN_TEXT)
+        subprocess.run(["systemctl", "daemon-reload"])
+        # Reiniciamos bluetoothd siempre: asi arranca limpio con nuestra configuracion
+        subprocess.run(["systemctl", "restart", "bluetooth"])
+        self.bus = dbus.SystemBus()
+        for _ in range(50):
+            try:
+                self.adapter_props().Get("org.bluez.Adapter1", "Address")
+                break
+            except dbus.DBusException:
+                time.sleep(0.2)
+        else:
+            self.log("ERROR: el adaptador Bluetooth no aparecio.")
+            return
+        p = self.adapter_props()
+        p.Set("org.bluez.Adapter1", "Powered", dbus.Boolean(True))
+        p.Set("org.bluez.Adapter1", "Alias", dbus.String("Xbox Wireless Controller"))
+        p.Set("org.bluez.Adapter1", "Pairable", dbus.Boolean(True))
+        p.Set("org.bluez.Adapter1", "Discoverable", dbus.Boolean(False))
+        manager = dbus.Interface(self.bus.get_object("org.bluez", "/org/bluez"),
+                                 "org.bluez.ProfileManager1")
+        manager.RegisterProfile(PROFILE_PATH, HID_UUID, {
+            "ServiceRecord": SDP_RECORD, "Role": "server",
+            "RequireAuthentication": dbus.Boolean(False),
+            "RequireAuthorization": dbus.Boolean(False),
+        })
+        subprocess.run(["btmgmt", "--index", "0", "class", "5", "8"],
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        self.agent = subprocess.Popen(["bt-agent", "-c", "NoInputNoOutput"],
+                                      stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        self.ctrl_srv = self.listen(PSM_CTRL)
+        self.intr_srv = self.listen(PSM_INTR)
+        self.active = True
+        self.log("Modo mando ACTIVO.")
+        if self.cfg.get("host"):
+            self.schedule_reconnect(tries=3, delay=1)
+
+    def deactivate(self):
+        if not self.active:
+            return
+        self.log("Desactivando modo mando...")
+        self.close_session()
+        for s in (self.ctrl_srv, self.intr_srv):
+            if s:
+                s.close()
+        self.ctrl_srv = self.intr_srv = None
+        try:
+            dbus.Interface(self.bus.get_object("org.bluez", "/org/bluez"),
+                           "org.bluez.ProfileManager1").UnregisterProfile(PROFILE_PATH)
+        except dbus.DBusException:
+            pass
+        if self.agent:
+            self.agent.terminate()
+            self.agent = None
+        for path in (DROPIN, BT_CONF):
+            try:
+                os.unlink(path)
+            except FileNotFoundError:
+                pass
+        subprocess.run(["systemctl", "daemon-reload"])
+        subprocess.run(["systemctl", "restart", "bluetooth"])
+        self.active = False
+        self.pairing_until = 0
+        self.reconnect_tries = 0
+        self.log("Bluetooth restaurado a la normalidad.")
+
+    def listen(self, psm):
+        s = socket.socket(socket.AF_BLUETOOTH, socket.SOCK_SEQPACKET, socket.BTPROTO_L2CAP)
+        s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        s.bind((socket.BDADDR_ANY, psm))
+        s.listen(1)
+        return s
+
+    def start_pairing(self):
+        if not self.active:
+            self.activate()
+        self.pairing_until = time.time() + 180
+        p = self.adapter_props()
+        p.Set("org.bluez.Adapter1", "Pairable", dbus.Boolean(True))
+        p.Set("org.bluez.Adapter1", "Discoverable", dbus.Boolean(True))
+        self.log("Modo emparejamiento (3 min): en la TV busca 'Xbox Wireless Controller'.")
+
+    def stop_pairing(self):
+        self.pairing_until = 0
+        if self.active:
+            try:
+                self.adapter_props().Set("org.bluez.Adapter1", "Discoverable", dbus.Boolean(False))
+            except dbus.DBusException:
+                pass
+
+    def device_name(self, addr):
+        try:
+            path = "/org/bluez/hci0/dev_" + addr.replace(":", "_")
+            props = dbus.Interface(self.bus.get_object("org.bluez", path),
+                                   "org.freedesktop.DBus.Properties")
+            return str(props.Get("org.bluez.Device1", "Alias"))
+        except dbus.DBusException:
+            return addr
+
+    # ---------------------------------------------------------------- sesion con la TV
+    def session_started(self, ctrl, intr, addr):
+        self.close_session(quiet=True)
+        self.ctrl, self.intr, self.host_addr = ctrl, intr, addr
+        self.reconnect_tries = 0
+        self.bt_rtt.clear()
+        name = self.device_name(addr)
+        self.cfg["host"] = {"addr": addr, "name": name}
+        self.save_config()
+        if self.pairing_until:
+            self.stop_pairing()
+        self.log(f"Conectado a {name} ({addr}).")
+        self.send_report()
+
+    def close_session(self, quiet=False, unplug=False):
+        if not self.ctrl and not self.intr:
+            return
+        if unplug and self.ctrl:
+            try:
+                self.ctrl.send(b"\x15")  # HID_CONTROL: VIRTUAL_CABLE_UNPLUG
+            except OSError:
+                pass
+        for s in (self.ctrl, self.intr):
+            try:
+                s.close()
+            except Exception:
+                pass
+        self.ctrl = self.intr = None
+        self.rumble(0, 0, 0)
+        if not quiet:
+            self.log("Sesion con la TV cerrada.")
+
+    def schedule_reconnect(self, tries=3, delay=0):
+        if not self.active or not self.cfg.get("host") or self.ctrl:
+            return
+        self.reconnect_tries = tries
+        self.next_reconnect = time.time() + delay
+
+    def connect_thread(self, addr):
+        def attempt():
+            ctrl = intr = None
+            try:
+                ctrl = socket.socket(socket.AF_BLUETOOTH, socket.SOCK_SEQPACKET,
+                                     socket.BTPROTO_L2CAP)
+                ctrl.settimeout(10)
+                ctrl.connect((addr, PSM_CTRL))
+                intr = socket.socket(socket.AF_BLUETOOTH, socket.SOCK_SEQPACKET,
+                                     socket.BTPROTO_L2CAP)
+                intr.settimeout(10)
+                intr.connect((addr, PSM_INTR))
+                ctrl.settimeout(None)
+                intr.settimeout(None)
+                self.results.put(("connected", ctrl, intr, addr))
+            except OSError as err:
+                for s in (ctrl, intr):
+                    if s:
+                        s.close()
+                self.results.put(("failed", str(err)))
+            self.wake()
+        self.connecting = True
+        threading.Thread(target=attempt, daemon=True).start()
+
+    def disconnect_device(self, addr):
+        try:
+            path = "/org/bluez/hci0/dev_" + addr.replace(":", "_")
+            dbus.Interface(self.bus.get_object("org.bluez", path),
+                           "org.bluez.Device1").Disconnect()
+        except dbus.DBusException:
+            pass
+
+    def forget(self):
+        host = self.cfg.get("host")
+        self.close_session(unplug=True)
+        if host and self.bus:
+            try:
+                adapter = dbus.Interface(self.bus.get_object("org.bluez", "/org/bluez/hci0"),
+                                         "org.bluez.Adapter1")
+                adapter.RemoveDevice("/org/bluez/hci0/dev_" + host["addr"].replace(":", "_"))
+            except dbus.DBusException:
+                pass
+        self.cfg["host"] = None
+        self.reconnect_tries = 0
+        self.save_config()
+        self.log("TV olvidada.")
+
+    def handle_control(self, data):
+        msg_type, param = data[0] >> 4, data[0] & 0x0F
+        if msg_type == 0x1:
+            if param == 0x5:
+                self.log("La TV pidio desemparejar (virtual cable unplug).")
+                return False
+            return True
+        if msg_type == 0x4:
+            self.ctrl.send(b"\xa1\x01" + self.state.report(self.cfg["mapping"]))
+        elif msg_type == 0x5:
+            if param & 0x3 == 0x2:     # SET_REPORT de salida = vibracion
+                self.handle_output(data[1:])
+            self.ctrl.send(b"\x00")
+        elif msg_type == 0x6:
+            self.ctrl.send(b"\xa0\x01")
+        elif msg_type == 0x8:
+            self.ctrl.send(b"\xa0\x00")
+        elif msg_type in (0x7, 0x9):
+            self.ctrl.send(b"\x00")
+        else:
+            self.ctrl.send(b"\x03")
+        return True
+
+    def handle_output(self, payload):
+        """Report de salida 3 del Xbox: enable, LT, RT, fuerte, debil, duracion, retardo, repetir."""
+        if len(payload) < 7 or payload[0] != 0x03:
+            return
+        enable, _lt, _rt, strong, weak, duration = payload[1:7]
+        loops = payload[8] if len(payload) > 8 else 0
+        if enable == 0:
+            strong = weak = 0
+        ms = 30000 if duration == 255 else max(50, duration * 10 * (loops + 1))
+        self.last_rumble = {"strong": strong, "weak": weak, "time": time.time()}
+        self.rumble(strong, weak, ms)
+
+    def rumble(self, strong, weak, ms):
+        """strong/weak en 0..100."""
+        if not self.pad:
+            return
+        try:
+            if self.ff_id is not None:
+                self.pad.erase_effect(self.ff_id)
+                self.ff_id = None
+            if not self.cfg.get("rumble", True) or (strong == 0 and weak == 0):
+                return
+            k = 0xFFFF * self.cfg.get("rumble_strength", 100) / 10000
+            effect = ff.Effect(
+                ec.FF_RUMBLE, -1, 0, ff.Trigger(0, 0), ff.Replay(min(ms, 65535), 0),
+                ff.EffectType(ff_rumble_effect=ff.Rumble(
+                    strong_magnitude=int(min(strong, 100) * k),
+                    weak_magnitude=int(min(weak, 100) * k))))
+            self.ff_id = self.pad.upload_effect(effect)
+            self.pad.write(ec.EV_FF, self.ff_id, 1)
+        except OSError as err:
+            self.log("No se pudo hacer vibrar el control:", err)
+
+    def send_report(self, event_time=None):
+        if not self.intr:
+            return
+        try:
+            self.intr.send(b"\xa1\x01" + self.state.report(self.cfg["mapping"]))
+        except OSError as err:
+            self.log("Error enviando a la TV:", err)
+            self.close_session()
+            self.schedule_reconnect(tries=3, delay=2)
+            return
+        now = time.time()
+        self.sent_times.append(now)
+        if event_time:
+            self.lat_bridge.append((now - event_time) * 1000)
+
+    # ---------------------------------------------------------------- Pro Controller
+    def find_pad(self):
+        for path in evdev.list_devices():
+            try:
+                d = evdev.InputDevice(path)
+            except OSError:
+                continue
+            if "Pro Controller" in d.name and "IMU" not in d.name:
+                self.log(f"Pro Controller detectado ({d.path}).")
+                self.ff_id = None
+                return d
+            d.close()
+        return None
+
+    def read_pad(self):
+        try:
+            events = list(self.pad.read())
+        except OSError:
+            self.log("Pro Controller desconectado.")
+            self.pad = None
+            self.state = PadState()
+            self.send_report()
+            return
+        changed = False
+        home_pressed = False
+        for e in events:
+            if e.type == ec.EV_SYN and e.code == ec.SYN_REPORT:
+                self.pad_syn_times.append(e.timestamp())
+                if changed:
+                    self.send_report(e.timestamp())
+                    changed = False
+            elif self.state.update(e):
+                changed = True
+                if e.type == ec.EV_KEY and e.code == ec.BTN_MODE and e.value == 1:
+                    home_pressed = True
+        if changed:
+            self.send_report()
+        # HOME con la TV desconectada = intentar reconectar (como un mando de verdad)
+        if home_pressed and self.active and not self.ctrl and not self.connecting:
+            self.log("HOME pulsado: intentando reconectar con la TV...")
+            self.schedule_reconnect(tries=2)
+
+    # ---------------------------------------------------------------- latencia
+    def ping_loop(self):
+        while self.running:
+            addr = self.host_addr if self.ctrl else None
+            if addr:
+                try:
+                    out = subprocess.run(["l2ping", "-c", "1", "-s", "16", "-t", "2", addr],
+                                         capture_output=True, text=True, timeout=4).stdout
+                    m = re.search(r"time ([\d.]+)ms", out)
+                    if m:
+                        self.bt_rtt.append(float(m.group(1)))
+                except (subprocess.TimeoutExpired, OSError):
+                    pass
+            time.sleep(2)
+
+    def latency(self):
+        lat = {}
+        if self.lat_bridge:
+            vals = sorted(self.lat_bridge)
+            lat["bridge_avg"] = statistics.fmean(vals)
+            lat["bridge_p95"] = vals[int(len(vals) * 0.95) - 1] if len(vals) > 1 else vals[0]
+        syn = list(self.pad_syn_times)
+        if len(syn) > 10 and time.time() - syn[-1] < 2:
+            gaps = [b - a for a, b in zip(syn, syn[1:]) if 0 < b - a < 0.1]
+            if gaps:
+                lat["pad_interval"] = statistics.median(gaps) * 1000
+        if self.bt_rtt and self.ctrl:
+            lat["bt_rtt"] = statistics.median(self.bt_rtt)
+        now = time.time()
+        lat["send_rate"] = sum(1 for t in self.sent_times if now - t < 1)
+        if "pad_interval" in lat and "bridge_avg" in lat and "bt_rtt" in lat:
+            lat["total"] = lat["pad_interval"] / 2 + lat["bridge_avg"] + lat["bt_rtt"] / 2
+        return lat
+
+    # ---------------------------------------------------------------- IPC con la app
+    def status(self):
+        host = self.cfg.get("host")
+        if not self.active:
+            state = "off"
+        elif self.ctrl:
+            state = "connected"
+        elif self.pairing_until:
+            state = "pairing"
+        elif self.connecting:
+            state = "connecting"
+        else:
+            state = "waiting"
+        return {
+            "state": state,
+            "active": self.active,
+            "host": host,
+            "pad": self.pad.name if self.pad else None,
+            "pressed": sorted(self.state.pressed),
+            "pairing_left": max(0, int(self.pairing_until - time.time())) if self.pairing_until else 0,
+            "config": {k: self.cfg[k] for k in ("mapping", "auto_start", "rumble", "rumble_strength")},
+            "latency": self.latency(),
+            "last_rumble": self.last_rumble,
+            "log": list(self.logs)[-60:],
+        }
+
+    def handle_ipc(self, conn):
+        try:
+            conn.settimeout(2)
+            data = b""
+            while not data.endswith(b"\n"):
+                chunk = conn.recv(65536)
+                if not chunk:
+                    break
+                data += chunk
+            req = json.loads(data or b"{}")
+            cmd = req.get("cmd")
+            if cmd == "activate":
+                self.activate()
+            elif cmd == "deactivate":
+                self.deactivate()
+            elif cmd == "pair":
+                self.start_pairing()
+            elif cmd == "stop_pairing":
+                self.stop_pairing()
+            elif cmd == "connect":
+                if not self.active:
+                    self.activate()
+                self.schedule_reconnect(tries=2)
+            elif cmd == "disconnect":
+                addr = self.host_addr
+                self.reconnect_tries = 0
+                self.close_session()
+                if addr:
+                    self.disconnect_device(addr)
+            elif cmd == "forget":
+                self.forget()
+            elif cmd == "set_mapping":
+                self.cfg["mapping"] = {str(k): str(v) for k, v in req["mapping"].items()}
+                self.save_config()
+                self.send_report()
+            elif cmd == "set_option":
+                if req["key"] in ("auto_start", "rumble", "rumble_strength"):
+                    self.cfg[req["key"]] = req["value"]
+                    self.save_config()
+            elif cmd == "test_rumble":
+                self.rumble(80, 80, 600)
+            resp = self.status() if cmd in (None, "status") else {"ok": True}
+        except Exception as err:  # la app nunca debe tumbar el servicio
+            self.log("Error en comando:", err)
+            resp = {"ok": False, "error": str(err)}
+        try:
+            conn.sendall(json.dumps(resp).encode() + b"\n")
+        except OSError:
+            pass
+        conn.close()
+
+    # ---------------------------------------------------------------- bucle principal
+    def run(self):
+        threading.Thread(target=self.ping_loop, daemon=True).start()
+        if self.cfg.get("auto_start"):
+            try:
+                self.activate()
+            except Exception as err:
+                self.log("No se pudo activar al inicio:", err)
+        while self.running:
+            now = time.time()
+            if not self.pad and now >= self.pad_rescan_at:
+                self.pad = self.find_pad()
+                self.pad_rescan_at = now + 2
+            if self.pairing_until and now > self.pairing_until:
+                self.log("Fin del modo emparejamiento.")
+                self.stop_pairing()
+            if (self.reconnect_tries > 0 and not self.connecting and not self.ctrl
+                    and now >= self.next_reconnect and self.cfg.get("host")):
+                self.reconnect_tries -= 1
+                self.log(f"Conectando con {self.cfg['host']['name']}...")
+                self.connect_thread(self.cfg["host"]["addr"])
+
+            watch = [self.ipc, self.wake_r]
+            for s in (self.ctrl_srv, self.ctrl, self.intr, self.pad):
+                if s:
+                    watch.append(s)
+            ready, _, _ = select.select(watch, [], [], 0.5)
+
+            for src in ready:
+                if src is self.ipc:
+                    conn, _ = self.ipc.accept()
+                    self.handle_ipc(conn)
+                elif src is self.wake_r:
+                    try:
+                        os.read(self.wake_r, 64)
+                    except BlockingIOError:
+                        pass
+                elif src is self.ctrl_srv:
+                    ctrl, addr = self.ctrl_srv.accept()
+                    self.log(f"La TV ({addr[0]}) abrio el canal de control.")
+                    self.intr_srv.settimeout(10)
+                    try:
+                        intr, _ = self.intr_srv.accept()
+                        self.session_started(ctrl, intr, addr[0])
+                    except OSError:
+                        self.log("La TV no abrio el canal de datos.")
+                        ctrl.close()
+                elif src is self.ctrl and self.ctrl:
+                    try:
+                        data = self.ctrl.recv(64)
+                    except OSError:
+                        data = b""
+                    if not data or not self.handle_control(data):
+                        self.close_session()
+                        if data:   # la TV pidio desemparejar
+                            self.cfg["host"] = None
+                            self.save_config()
+                        else:
+                            self.schedule_reconnect(tries=3, delay=2)
+                elif src is self.intr and self.intr:
+                    try:
+                        data = self.intr.recv(64)
+                    except OSError:
+                        data = b""
+                    if not data:
+                        self.close_session()
+                        self.schedule_reconnect(tries=3, delay=2)
+                    elif data[0] == 0xA2:
+                        self.handle_output(data[1:])
+                elif src is self.pad and self.pad:
+                    self.read_pad()
+
+            while not self.results.empty():
+                res = self.results.get()
+                self.connecting = False
+                if res[0] == "connected" and self.active:
+                    self.session_started(res[1], res[2], res[3])
+                elif res[0] == "connected":
+                    res[1].close()
+                    res[2].close()
+                else:
+                    self.log("No se pudo conectar:", res[1])
+                    self.next_reconnect = time.time() + 5
+
+    def shutdown(self, *_):
+        self.running = False
+        try:
+            self.deactivate()
+        finally:
+            sys.exit(0)
+
+
+def main():
+    if os.geteuid() != 0:
+        sys.exit("El servicio debe ejecutarse como root (lo hace systemd).")
+    bridge = Bridge()
+    signal.signal(signal.SIGTERM, bridge.shutdown)
+    signal.signal(signal.SIGINT, bridge.shutdown)
+    bridge.run()
+
+
+if __name__ == "__main__":
+    main()
