@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Switch → Xbox Bridge
+Comment=Usa el Pro Controller de Switch como mando Xbox en la TV
+Exec=python3 /opt/xbox-bridge/gui.py
+Icon=input-gaming
+Terminal=false
+Categories=Game;Utility;
