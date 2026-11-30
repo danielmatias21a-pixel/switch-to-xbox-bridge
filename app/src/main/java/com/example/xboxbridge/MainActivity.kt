@@ -182,5 +182,87 @@ class MainActivity : AppCompatActivity() {
         }
         return super.dispatchKeyEvent(event)
     }
+    override fun dispatchGenericMotionEvent(event: MotionEvent): Boolean {
+        if (isGamepadDevice(event.device) && event.action == MotionEvent.ACTION_MOVE) {
+            updateAxes(event)
+            sendReport()
+            return true
+        }
+        return super.dispatchGenericMotionEvent(event)
+    }
 
-    override fun dispatchG
+    // Devuelve true si el botón presionado es uno que reconocemos
+    private fun setButton(keyCode: Int, pressed: Boolean): Boolean {
+        val bit = when (keyCode) {
+            KeyEvent.KEYCODE_BUTTON_A -> 0
+            KeyEvent.KEYCODE_BUTTON_B -> 1
+            KeyEvent.KEYCODE_BUTTON_X -> 2
+            KeyEvent.KEYCODE_BUTTON_Y -> 3
+            KeyEvent.KEYCODE_BUTTON_L1 -> 4
+            KeyEvent.KEYCODE_BUTTON_R1 -> 5
+            KeyEvent.KEYCODE_BUTTON_L2 -> 6
+            KeyEvent.KEYCODE_BUTTON_R2 -> 7
+            KeyEvent.KEYCODE_BUTTON_SELECT -> 8
+            KeyEvent.KEYCODE_BUTTON_START -> 9
+            KeyEvent.KEYCODE_BUTTON_THUMBL -> 10
+            KeyEvent.KEYCODE_BUTTON_THUMBR -> 11
+            KeyEvent.KEYCODE_BUTTON_MODE -> 12
+            else -> -1
+        }
+        if (bit < 0) return false
+
+        val byteIndex = if (bit < 8) 0 else 1
+        val localBit = bit % 8
+        var current = report[byteIndex].toInt()
+        current = if (pressed) {
+            current or (1 shl localBit)
+        } else {
+            current and (1 shl localBit).inv()
+        }
+        report[byteIndex] = current.toByte()
+        return true
+    }
+
+    private fun updateAxes(event: MotionEvent) {
+        report[2] = scaleAxis(event.getAxisValue(MotionEvent.AXIS_X))
+        report[3] = scaleAxis(event.getAxisValue(MotionEvent.AXIS_Y))
+        report[4] = scaleAxis(event.getAxisValue(MotionEvent.AXIS_Z))
+        report[5] = scaleAxis(event.getAxisValue(MotionEvent.AXIS_RZ))
+
+        val hatX = event.getAxisValue(MotionEvent.AXIS_HAT_X)
+        val hatY = event.getAxisValue(MotionEvent.AXIS_HAT_Y)
+        val hatValue = computeHat(hatX, hatY)
+        report[6] = (hatValue and 0x0F).toByte()
+    }
+
+    private fun scaleAxis(value: Float): Byte {
+        val scaled = (value * 127f).toInt().coerceIn(-127, 127)
+        return scaled.toByte()
+    }
+
+    private fun computeHat(hatX: Float, hatY: Float): Int {
+        return when {
+            hatY < -0.5f && hatX > 0.5f -> 1
+            hatY < -0.5f && hatX < -0.5f -> 7
+            hatY < -0.5f -> 0
+            hatY > 0.5f && hatX > 0.5f -> 3
+            hatY > 0.5f && hatX < -0.5f -> 5
+            hatY > 0.5f -> 4
+            hatX > 0.5f -> 2
+            hatX < -0.5f -> 6
+            else -> 8 // Neutral (null state)
+        }
+    }
+
+    private fun sendReport() {
+        val device = hostDevice ?: return
+        hidDevice?.sendReport(device, REPORT_ID.toInt(), report)
+    }
+
+    override fun onDestroy() {
+        super.onDestroy()
+        val adapter = BluetoothAdapter.getDefaultAdapter()
+        hidDevice?.let { adapter?.closeProfileProxy(BluetoothProfile.HID_DEVICE, it) }
+    }
+}
+
