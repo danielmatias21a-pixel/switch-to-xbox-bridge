@@ -97,7 +97,8 @@ class HidBridgeService : Service() {
         mainHandler.removeCallbacksAndMessages(null)
         try {
             unregisterReceiver(bondReceiver)
-        } catch (_: IllegalArgumentException) {
+        } catch (e: IllegalArgumentException) {
+            Log.w(TAG, "Receiver no registrado", e)
         }
         // FIX: anular el registro ANTES de cerrar el proxy. Si solo se cierra el
         // proxy, la app HID puede quedar registrada (el stack solo admite una a la
@@ -105,7 +106,9 @@ class HidBridgeService : Service() {
         // teléfono sigue desactivado, así que otros mandos BT no pueden reconectar.
         hidDevice?.let { proxy ->
             hostDevice?.let { proxy.disconnect(it) }
-            if (registered) proxy.unregisterApp()
+            // Siempre: el registro puede estar aceptado aunque onAppStatusChanged
+            // aún no haya llegado. Si no hay nada registrado, simplemente devuelve false.
+            proxy.unregisterApp()
             bluetoothManager?.adapter?.closeProfileProxy(BluetoothProfile.HID_DEVICE, proxy)
         }
         hidDevice = null
@@ -264,7 +267,7 @@ class HidBridgeService : Service() {
 
     private fun BluetoothDevice.label(): String = try {
         name ?: address
-    } catch (_: SecurityException) {
+    } catch (e: SecurityException) {
         address
     }
 
