@@ -24,13 +24,17 @@ Luego abre **Switch → Xbox Bridge** desde el escritorio o el menú.
 - **Latencia**: intervalo del control USB, procesamiento del puente y Bluetooth
   (ping L2CAP), con un total estimado en ms.
 - **Vibración**: reenvía la vibración que pide la TV al Pro Controller.
+- **Diagnóstico**: envía cada posición de botón a la TV por separado (para comprobar
+  con hardwaretester.com/gamepad en el navegador de la TV) y permite corregir posiciones.
 
 ## Cómo funciona
 
 - `xbox_bridge/daemon.py` — servicio systemd (root). Arranca `bluetoothd` sin el plugin
   `input` y con clase de dispositivo gamepad (`0x000508`) e ID `045E:02FD`, registra un
   registro SDP HID por D-Bus y atiende los canales L2CAP 17 (control) y 19 (interrupt).
-  Lee el Pro Controller con evdev y manda reports HID de 15 bytes.
+  Lee el Pro Controller con evdev y manda reports HID de 16 bytes con la disposición del
+  Xbox One S original por Bluetooth (`A B _ X Y _ LB RB _ _ _ Menú Xbox L3 R3`, View como
+  tecla Consumer "AC Back"), verificada en LG webOS 6 + GeForce NOW.
 - `xbox_bridge/gui.py` — app GTK 3; habla con el servicio por `/run/xbox-bridge/control.sock`.
 - Configuración en `/etc/xbox-bridge/config.json`.
 

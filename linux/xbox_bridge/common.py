@@ -25,10 +25,16 @@ PRO_BUTTONS = [
 ]
 
 # Botones del mando Xbox emulado. Valor = numero de boton HID (1..16).
+# La TV (LG webOS 6 + GeForce NOW) espera la disposicion del Xbox One S original
+# por Bluetooth, con "huecos": A B _ X Y _ LB RB _ _ View Menu Xbox L3 R3.
+# Verificado con hardwaretester.com/gamepad en la TV. Se puede sobrescribir con
+# "button_bits" en config.json o desde el panel de diagnostico de la app.
+# View no es un boton de mando: va como tecla Consumer "AC Back" (bit aparte).
 XBOX_BUTTON_BITS = {
-    "A": 1, "B": 2, "X": 3, "Y": 4, "LB": 5, "RB": 6,
-    "VIEW": 7, "MENU": 8, "LS": 9, "RS": 10, "XBOX": 11, "SHARE": 12,
+    "A": 1, "B": 2, "X": 4, "Y": 5, "LB": 7, "RB": 8,
+    "MENU": 12, "XBOX": 13, "LS": 14, "RS": 15, "SHARE": 16,
 }
+LAYOUT_VERSION = 3
 XBOX_TRIGGERS = ("LT", "RT")
 
 # Etiquetas para la app
@@ -60,4 +66,6 @@ DEFAULT_CONFIG = {
     "rumble_strength": 100,  # %
     "host": None,            # {"addr": "...", "name": "..."} ultima TV emparejada
     "gui_group": None,       # grupo con permiso para usar la app
+    "button_bits": {},       # correcciones de posicion de boton HID para la TV
+    "layout_version": 0,
 }

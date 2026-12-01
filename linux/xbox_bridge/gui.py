@@ -9,7 +9,8 @@ import threading
 import gi
 
 gi.require_version("Gtk", "3.0")
-from gi.repository import GLib, Gtk  # noqa: E402
+gi.require_version("Gdk", "3.0")
+from gi.repository import Gdk, GLib, Gtk  # noqa: E402
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from common import (PRESET_BY_LABEL, PRESET_POSITIONAL, PRO_BUTTONS,  # noqa: E402
@@ -55,6 +56,22 @@ def call(cmd=None, timeout=15, **kw):
         s.close()
 
 
+def wheel_scrolls_page(widget):
+    """Que la rueda del raton desplace la pagina en vez de cambiar el valor del widget."""
+    def on_scroll(w, event):
+        parent = w.get_parent()
+        while parent and not isinstance(parent, Gtk.ScrolledWindow):
+            parent = parent.get_parent()
+        if parent:
+            adj = parent.get_vadjustment()
+            ok, _dx, dy = event.get_scroll_deltas()
+            if not ok:
+                dy = {Gdk.ScrollDirection.UP: -1, Gdk.ScrollDirection.DOWN: 1}.get(event.direction, 0)
+            adj.set_value(adj.get_value() + dy * adj.get_step_increment() * 3)
+        return True  # el widget nunca recibe la rueda
+    widget.connect("scroll-event", on_scroll)
+
+
 def set_class(widget, cls, on=True):
     ctx = widget.get_style_context()
     (ctx.add_class if on else ctx.remove_class)(cls)
@@ -80,6 +97,7 @@ class App(Gtk.Window):
         nb.append_page(self.build_connection(), Gtk.Label(label="Conexión"))
         nb.append_page(self.build_mapping(), Gtk.Label(label="Botones"))
         nb.append_page(self.build_latency(), Gtk.Label(label="Latencia"))
+        nb.append_page(self.build_diag(), Gtk.Label(label="Diagnóstico"))
         nb.append_page(self.build_log(), Gtk.Label(label="Registro"))
 
         self.connect("destroy", Gtk.main_quit)
@@ -133,6 +151,7 @@ class App(Gtk.Window):
         rrow.pack_start(self.rumble_chk, False, False, 0)
         self.rumble_scale = Gtk.Scale.new_with_range(Gtk.Orientation.HORIZONTAL, 10, 100, 10)
         self.rumble_scale.set_hexpand(True)
+        self.rumble_scale.connect("scroll-event", lambda *_: True)
         self.rumble_scale.connect("value-changed",
                                   lambda w: self.set_option("rumble_strength", int(w.get_value())))
         rrow.pack_start(self.rumble_scale, True, True, 0)
@@ -203,6 +222,7 @@ class App(Gtk.Window):
             for tid, tlabel in XBOX_TARGETS:
                 combo.append(tid, tlabel)
             combo.connect("changed", self.on_map_changed)
+            wheel_scrolls_page(combo)
             grid.attach(lbl, 0, i, 1, 1)
             grid.attach(combo, 1, i, 1, 1)
             self.map_labels[code], self.map_combos[code] = lbl, combo
@@ -301,6 +321,79 @@ class App(Gtk.Window):
             self.lat_total.set_text(f"≈ {total:.0f} ms")
             set_class(self.lat_total, "good" if total < 20 else "warn" if total < 40 else "bad")
 
+    # ------------------------------------------------------------ pestaña Diagnóstico
+    def build_diag(self):
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10, margin=12)
+        intro = Gtk.Label(xalign=0, wrap=True, max_width_chars=60)
+        intro.set_markup(
+            "<b>¿Qué botón recibe la TV?</b>\n"
+            "1. Con la TV conectada, abre el <b>navegador web de la TV</b> y entra en "
+            "<b>hardwaretester.com/gamepad</b>.\n"
+            "2. Pulsa aquí cada botón: durante medio segundo la TV recibirá esa posición. "
+            "Mira qué se ilumina en la página (B0, B1… o la cruceta).\n"
+            "3. Si algo está en otra posición, corrígelo abajo en <i>Posición de cada función</i>.")
+        box.pack_start(intro, False, False, 0)
+
+        grid = Gtk.Grid(column_spacing=6, row_spacing=6, column_homogeneous=True)
+        self.diag_btns = {}
+        for n in range(1, 17):
+            b = Gtk.Button(label=str(n))
+            b.connect("clicked", lambda _w, n=n: self.diag_send(bit=n))
+            grid.attach(b, (n - 1) % 4, (n - 1) // 4, 1, 1)
+            self.diag_btns[n] = b
+        row = 4
+        for i, (lbl, hat) in enumerate([("▲", 1), ("▼", 5), ("◀", 7), ("▶", 3)]):
+            b = Gtk.Button(label=lbl)
+            b.connect("clicked", lambda _w, h=hat: self.diag_send(hat=h))
+            grid.attach(b, i, row, 1, 1)
+        for i, trig in enumerate(("LT", "RT")):
+            b = Gtk.Button(label=trig)
+            b.connect("clicked", lambda _w, t=trig: self.diag_send(trigger=t))
+            grid.attach(b, i, row + 1, 1, 1)
+        back = Gtk.Button(label="View (Atrás)")
+        back.connect("clicked", lambda _w: self.diag_send(back=True))
+        grid.attach(back, 2, row + 1, 2, 1)
+        box.pack_start(grid, False, False, 0)
+
+        box.pack_start(Gtk.Separator(), False, False, 4)
+        hdr = Gtk.Label(xalign=0, wrap=True)
+        hdr.set_markup("<b>Posición de cada función</b>  (número de botón que se envía a la TV; "
+                       "en View, 0 = tecla Atrás)")
+        box.pack_start(hdr, False, False, 0)
+        fgrid = Gtk.Grid(column_spacing=10, row_spacing=6)
+        self.bit_spins = {}
+        funcs = [("A", "A"), ("B", "B"), ("X", "X"), ("Y", "Y"), ("LB", "LB"), ("RB", "RB"),
+                 ("VIEW", "View"), ("MENU", "Menú"), ("LS", "Clic stick izq. (L3)"),
+                 ("RS", "Clic stick der. (R3)"), ("XBOX", "Botón Xbox"), ("SHARE", "Compartir")]
+        for i, (key, label) in enumerate(funcs):
+            lbl = Gtk.Label(label=label, xalign=0)
+            spin = Gtk.SpinButton.new_with_range(0 if key == "VIEW" else 1, 16, 1)
+            if key == "VIEW":
+                spin.set_tooltip_text("0 = tecla Atrás (recomendado)")
+            spin.connect("value-changed", lambda w, k=key: self.on_bit_changed(k, w))
+            wheel_scrolls_page(spin)
+            fgrid.attach(lbl, (i % 2) * 2, i // 2, 1, 1)
+            fgrid.attach(spin, (i % 2) * 2 + 1, i // 2, 1, 1)
+            self.bit_spins[key] = spin
+        box.pack_start(fgrid, False, False, 0)
+        reset = Gtk.Button(label="Restablecer posiciones de fábrica")
+        reset.connect("clicked", lambda *_: self.run_cmd("reset_button_bits"))
+        box.pack_start(reset, False, False, 0)
+
+        scroll = Gtk.ScrolledWindow()
+        scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        scroll.add(box)
+        return scroll
+
+    def diag_send(self, **kw):
+        threading.Thread(target=lambda: call("test_input", timeout=5, **kw), daemon=True).start()
+
+    def on_bit_changed(self, key, spin):
+        if not self.updating:
+            n = int(spin.get_value())
+            threading.Thread(target=lambda: call("set_button_bit", timeout=5, target=key, bit=n),
+                             daemon=True).start()
+
     # ------------------------------------------------------------ pestaña Registro
     def build_log(self):
         scroll = Gtk.ScrolledWindow(margin=12)
@@ -319,8 +412,9 @@ class App(Gtk.Window):
             try:
                 res = call(cmd, timeout=30, **kw)
                 err = None if res.get("ok", True) else res.get("error")
-            except OSError as e:
-                err = str(e)
+            except (OSError, ValueError) as e:
+                err = ("El servicio no responde. Espera unos segundos y vuelve a intentarlo.\n"
+                       "Si sigue igual, reinicia la laptop.\n\nDetalle: " + str(e))
             GLib.idle_add(self.cmd_done, err)
         threading.Thread(target=work, daemon=True).start()
 
@@ -405,6 +499,15 @@ class App(Gtk.Window):
             set_class(lbl, "pressed", code in pressed)
 
         self.update_latency(st["latency"])
+
+        bits = st.get("bits", {})
+        names = {v: k for k, v in bits.items()}
+        for n, b in self.diag_btns.items():
+            b.set_label(str(n) + (f" · {names[n]}" if n in names else ""))
+        for key, spin in self.bit_spins.items():
+            want = bits.get(key, 0)
+            if not spin.has_focus() and int(spin.get_value()) != want:
+                spin.set_value(want)
 
         log = "\n".join(st["log"])
         if log != self.last_log:

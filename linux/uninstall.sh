@@ -1,8 +1,8 @@
 #!/bin/bash
 # Desinstala Switch to Xbox Bridge y devuelve el Bluetooth a la normalidad.
 set -e
-if [ "$EUID" -ne 0 ]; then echo "Ejecuta: sudo ./uninstall.sh"; exit 1; fi
-USER_NAME="${SUDO_USER:-$(logname)}"
+if [ "$EUID" -ne 0 ]; then echo "Ejecuta: sudo ./uninstall.sh  (o pkexec)"; exit 1; fi
+if [ -n "$PKEXEC_UID" ]; then USER_NAME=$(id -nu "$PKEXEC_UID"); else USER_NAME="${SUDO_USER:-$(logname)}"; fi
 systemctl disable --now xbox-bridge 2>/dev/null || true
 rm -f /etc/systemd/system/xbox-bridge.service
 rm -f /etc/systemd/system/bluetooth.service.d/xbox-bridge.conf /etc/bluetooth/xbox-bridge.conf

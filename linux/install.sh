@@ -1,8 +1,8 @@
 #!/bin/bash
 # Instalador de Switch to Xbox Bridge. Ejecutar UNA vez:  sudo ./install.sh
 set -e
-if [ "$EUID" -ne 0 ]; then echo "Ejecuta: sudo ./install.sh"; exit 1; fi
-USER_NAME="${SUDO_USER:-$(logname)}"
+if [ "$EUID" -ne 0 ]; then echo "Ejecuta: sudo ./install.sh  (o pkexec)"; exit 1; fi
+if [ -n "$PKEXEC_UID" ]; then USER_NAME=$(id -nu "$PKEXEC_UID"); else USER_NAME="${SUDO_USER:-$(logname)}"; fi
 USER_HOME=$(getent passwd "$USER_NAME" | cut -d: -f6)
 USER_GROUP=$(id -gn "$USER_NAME")
 HERE="$(cd "$(dirname "$0")" && pwd)"

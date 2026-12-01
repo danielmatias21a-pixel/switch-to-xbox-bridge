@@ -26,8 +26,8 @@ from evdev import ecodes as ec
 from evdev import ff
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from common import (CONFIG_PATH, DEFAULT_CONFIG, SOCKET_PATH,  # noqa: E402
-                    XBOX_BUTTON_BITS)
+from common import (CONFIG_PATH, DEFAULT_CONFIG, LAYOUT_VERSION,  # noqa: E402
+                    PRESET_POSITIONAL, SOCKET_PATH, XBOX_BUTTON_BITS)
 
 PSM_CTRL = 0x11
 PSM_INTR = 0x13
@@ -49,10 +49,10 @@ AutoEnable = true
 """
 DROPIN_TEXT = """[Service]
 ExecStart=
-ExecStart=/usr/libexec/bluetooth/bluetoothd --noplugin=input -f /etc/bluetooth/xbox-bridge.conf
+ExecStart=/usr/libexec/bluetooth/bluetoothd --noplugin=input,hostname -f /etc/bluetooth/xbox-bridge.conf
 """
 
-# Descriptor HID estilo Xbox One S Bluetooth (report 1 = 15 bytes de entrada,
+# Descriptor HID estilo Xbox One S Bluetooth (report 1 = 16 bytes de entrada,
 # report 3 = 8 bytes de salida para vibracion).
 REPORT_DESCRIPTOR = bytes([
     0x05, 0x01, 0x09, 0x05, 0xA1, 0x01, 0x85, 0x01,
@@ -68,6 +68,9 @@ REPORT_DESCRIPTOR = bytes([
     0x66, 0x14, 0x00, 0x75, 0x04, 0x95, 0x01, 0x81, 0x42,
     0x75, 0x04, 0x95, 0x01, 0x15, 0x00, 0x25, 0x00, 0x35, 0x00, 0x45, 0x00, 0x65, 0x00, 0x81, 0x03,
     0x05, 0x09, 0x19, 0x01, 0x29, 0x10, 0x15, 0x00, 0x25, 0x01, 0x75, 0x01, 0x95, 0x10, 0x81, 0x02,
+    # View = Consumer "AC Back", como en el Xbox One S original por Bluetooth
+    0x05, 0x0C, 0x0A, 0x24, 0x02, 0x15, 0x00, 0x25, 0x01, 0x95, 0x01, 0x75, 0x01, 0x81, 0x02,
+    0x15, 0x00, 0x25, 0x00, 0x75, 0x07, 0x95, 0x01, 0x81, 0x03,
     0x06, 0x00, 0xFF, 0x09, 0x01, 0x85, 0x03, 0x15, 0x00, 0x26, 0xFF, 0x00,
     0x75, 0x08, 0x95, 0x08, 0x91, 0x02,
     0xC0,
@@ -116,6 +119,16 @@ HAT_TABLE = {(0, -1): 1, (1, -1): 2, (1, 0): 3, (1, 1): 4,
              (0, 1): 5, (-1, 1): 6, (-1, 0): 7, (-1, -1): 8}
 
 
+def run(cmd, timeout=20):
+    """Ejecuta un comando sin terminal y sin poder quedarse colgado."""
+    try:
+        return subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True,
+                              text=True, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        print("Tiempo agotado:", " ".join(cmd), flush=True)
+        return None
+
+
 def code_name(code):
     """Nombre canonico de un boton evdev (p.ej. 304 -> 'BTN_SOUTH')."""
     name = ec.BTN.get(code) or ec.KEY.get(code)
@@ -153,28 +166,41 @@ class PadState:
             return True
         return False
 
-    def report(self, mapping):
-        buttons, lt, rt = 0, False, False
+    def report(self, mapping, bits=XBOX_BUTTON_BITS, test=None):
+        buttons, lt, rt, back = 0, False, False, False
         for src in self.pressed:
             target = mapping.get(src, "NONE")
-            if target in XBOX_BUTTON_BITS:
-                buttons |= 1 << (XBOX_BUTTON_BITS[target] - 1)
+            if target == "VIEW" and "VIEW" not in bits:
+                back = True
+            elif target in bits:
+                buttons |= 1 << (bits[target] - 1)
             elif target == "LT":
                 lt = True
             elif target == "RT":
                 rt = True
+        hat = HAT_TABLE.get((self.hat_x, self.hat_y), 0)
+        if test:  # panel de diagnostico: forzar un boton/direccion concreta
+            if "bit" in test:
+                buttons |= 1 << (test["bit"] - 1)
+            if "hat" in test:
+                hat = test["hat"]
+            back = back or bool(test.get("back"))
+            lt = lt or test.get("trigger") == "LT"
+            rt = rt or test.get("trigger") == "RT"
         r = bytearray()
         for code in (ec.ABS_X, ec.ABS_Y, ec.ABS_RX, ec.ABS_RY):
             r += max(0, min(65535, self.axes[code] + 32768)).to_bytes(2, "little")
         r += (1023 if lt else 0).to_bytes(2, "little")
         r += (1023 if rt else 0).to_bytes(2, "little")
-        r.append(HAT_TABLE.get((self.hat_x, self.hat_y), 0))
+        r.append(hat)
         r += buttons.to_bytes(2, "little")
+        r.append(1 if back else 0)
         return bytes(r)
 
 
 class Bridge:
     def __init__(self):
+        self.pending_save = False
         self.cfg = self.load_config()
         self.logs = collections.deque(maxlen=200)
         self.state = PadState()
@@ -201,6 +227,7 @@ class Bridge:
         self.bt_rtt = collections.deque(maxlen=10)        # ms: ida y vuelta Bluetooth
         self.sent_times = collections.deque(maxlen=500)
         self.last_rumble = None
+        self.test = None          # diagnostico: {"bit"/"hat"/"trigger", "until"}
         self.ipc = self.open_ipc()
 
     # ---------------------------------------------------------------- utilidades
@@ -218,6 +245,13 @@ class Bridge:
             cfg["mapping"] = dict(DEFAULT_CONFIG["mapping"], **saved.get("mapping", {}))
         except (OSError, ValueError):
             pass
+        if cfg.get("layout_version", 0) < LAYOUT_VERSION:
+            # Cambio la posicion de los botones: el mapeo anterior (con parches
+            # para compensar) ya no aplica, volvemos al preset posicional.
+            cfg["mapping"] = dict(PRESET_POSITIONAL)
+            cfg["button_bits"] = {}
+            cfg["layout_version"] = LAYOUT_VERSION
+            self.pending_save = True
         return cfg
 
     def save_config(self):
@@ -246,7 +280,7 @@ class Bridge:
             try:
                 os.chown(SOCKET_PATH, 0, grp.getgrnam(self.cfg["gui_group"]).gr_gid)
                 mode = 0o660
-            except KeyError:
+            except (KeyError, PermissionError):
                 pass
         os.chmod(SOCKET_PATH, mode)
         s.listen(8)
@@ -256,6 +290,20 @@ class Bridge:
     def adapter_props(self):
         adapter = self.bus.get_object("org.bluez", "/org/bluez/hci0")
         return dbus.Interface(adapter, "org.freedesktop.DBus.Properties")
+
+    def set_adapter(self, prop, value):
+        self.adapter_props().Set("org.bluez.Adapter1", prop, value)
+
+    def retry(self, fn, tries=25, delay=0.4):
+        """Reintenta mientras BlueZ responda Busy / NotReady / InProgress."""
+        for i in range(tries):
+            try:
+                return fn()
+            except dbus.DBusException as err:
+                name = err.get_dbus_name() or ""
+                if i == tries - 1 or not name.endswith(("Busy", "NotReady", "InProgress")):
+                    raise
+                time.sleep(delay)
 
     def write_if_changed(self, path, text):
         try:
@@ -275,9 +323,9 @@ class Bridge:
         self.log("Activando modo mando...")
         changed = self.write_if_changed(BT_CONF, BT_CONF_TEXT)
         changed |= self.write_if_changed(DROPIN, DROPIN_TEXT)
-        subprocess.run(["systemctl", "daemon-reload"])
+        run(["systemctl", "daemon-reload"])
         # Reiniciamos bluetoothd siempre: asi arranca limpio con nuestra configuracion
-        subprocess.run(["systemctl", "restart", "bluetooth"])
+        run(["systemctl", "restart", "bluetooth"])
         self.bus = dbus.SystemBus()
         for _ in range(50):
             try:
@@ -288,20 +336,24 @@ class Bridge:
         else:
             self.log("ERROR: el adaptador Bluetooth no aparecio.")
             return
-        p = self.adapter_props()
-        p.Set("org.bluez.Adapter1", "Powered", dbus.Boolean(True))
-        p.Set("org.bluez.Adapter1", "Alias", dbus.String("Xbox Wireless Controller"))
-        p.Set("org.bluez.Adapter1", "Pairable", dbus.Boolean(True))
-        p.Set("org.bluez.Adapter1", "Discoverable", dbus.Boolean(False))
+        # Tras reiniciar, bluetoothd tarda un poco en encender el adaptador y
+        # responde "Busy" mientras tanto: esperamos y reintentamos.
+        self.retry(lambda: self.set_adapter("Powered", dbus.Boolean(True)))
+        for _ in range(50):
+            if bool(self.adapter_props().Get("org.bluez.Adapter1", "Powered")):
+                break
+            time.sleep(0.2)
+        self.retry(lambda: self.set_adapter("Alias", dbus.String("Xbox Wireless Controller")))
+        self.retry(lambda: self.set_adapter("Pairable", dbus.Boolean(True)))
+        self.retry(lambda: self.set_adapter("Discoverable", dbus.Boolean(False)))
         manager = dbus.Interface(self.bus.get_object("org.bluez", "/org/bluez"),
                                  "org.bluez.ProfileManager1")
-        manager.RegisterProfile(PROFILE_PATH, HID_UUID, {
+        self.retry(lambda: manager.RegisterProfile(PROFILE_PATH, HID_UUID, {
             "ServiceRecord": SDP_RECORD, "Role": "server",
             "RequireAuthentication": dbus.Boolean(False),
             "RequireAuthorization": dbus.Boolean(False),
-        })
-        subprocess.run(["btmgmt", "--index", "0", "class", "5", "8"],
-                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        }))
+        self.ensure_class()
         self.agent = subprocess.Popen(["bt-agent", "-c", "NoInputNoOutput"],
                                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         self.ctrl_srv = self.listen(PSM_CTRL)
@@ -310,6 +362,21 @@ class Bridge:
         self.log("Modo mando ACTIVO.")
         if self.cfg.get("host"):
             self.schedule_reconnect(tries=3, delay=1)
+
+    def cleanup_partial(self):
+        """Deshace una activacion que fallo a medias (sin tocar la config de bluetoothd)."""
+        for s in (self.ctrl_srv, self.intr_srv):
+            if s:
+                s.close()
+        self.ctrl_srv = self.intr_srv = None
+        if self.agent:
+            self.agent.terminate()
+            self.agent = None
+        try:
+            dbus.Interface(self.bus.get_object("org.bluez", "/org/bluez"),
+                           "org.bluez.ProfileManager1").UnregisterProfile(PROFILE_PATH)
+        except Exception:
+            pass
 
     def deactivate(self):
         if not self.active:
@@ -333,12 +400,24 @@ class Bridge:
                 os.unlink(path)
             except FileNotFoundError:
                 pass
-        subprocess.run(["systemctl", "daemon-reload"])
-        subprocess.run(["systemctl", "restart", "bluetooth"])
+        run(["systemctl", "daemon-reload"])
+        run(["systemctl", "restart", "bluetooth"])
         self.active = False
         self.pairing_until = 0
         self.reconnect_tries = 0
         self.log("Bluetooth restaurado a la normalidad.")
+
+    def ensure_class(self):
+        """Comprueba que el adaptador se anuncia como gamepad (0x__0508)."""
+        out = run(["hciconfig", "hci0", "class"], timeout=5)
+        m = re.search(r"Class: 0x([0-9a-fA-F]{6})", out.stdout if out else "")
+        if m and m.group(1)[2:].lower() == "0508":
+            self.log(f"Clase Bluetooth: 0x{m.group(1)} (gamepad)")
+            return
+        run(["hciconfig", "hci0", "class", "0x002508"], timeout=5)
+        out = run(["hciconfig", "hci0", "class"], timeout=5)
+        m = re.search(r"Class: 0x([0-9a-fA-F]{6})", out.stdout if out else "")
+        self.log("Clase Bluetooth:", "0x" + m.group(1) if m else "desconocida")
 
     def listen(self, psm):
         s = socket.socket(socket.AF_BLUETOOTH, socket.SOCK_SEQPACKET, socket.BTPROTO_L2CAP)
@@ -466,7 +545,7 @@ class Bridge:
                 return False
             return True
         if msg_type == 0x4:
-            self.ctrl.send(b"\xa1\x01" + self.state.report(self.cfg["mapping"]))
+            self.ctrl.send(b"\xa1\x01" + self.make_report())
         elif msg_type == 0x5:
             if param & 0x3 == 0x2:     # SET_REPORT de salida = vibracion
                 self.handle_output(data[1:])
@@ -514,11 +593,17 @@ class Bridge:
         except OSError as err:
             self.log("No se pudo hacer vibrar el control:", err)
 
+    def bits(self):
+        return dict(XBOX_BUTTON_BITS, **self.cfg.get("button_bits", {}))
+
+    def make_report(self):
+        return self.state.report(self.cfg["mapping"], self.bits(), self.test)
+
     def send_report(self, event_time=None):
         if not self.intr:
             return
         try:
-            self.intr.send(b"\xa1\x01" + self.state.report(self.cfg["mapping"]))
+            self.intr.send(b"\xa1\x01" + self.make_report())
         except OSError as err:
             self.log("Error enviando a la TV:", err)
             self.close_session()
@@ -577,7 +662,7 @@ class Bridge:
             addr = self.host_addr if self.ctrl else None
             if addr:
                 try:
-                    out = subprocess.run(["l2ping", "-c", "1", "-s", "16", "-t", "2", addr],
+                    out = subprocess.run(["l2ping", "-c", "1", "-s", "16", "-t", "2", addr], stdin=subprocess.DEVNULL,
                                          capture_output=True, text=True, timeout=4).stdout
                     m = re.search(r"time ([\d.]+)ms", out)
                     if m:
@@ -626,6 +711,7 @@ class Bridge:
             "pressed": sorted(self.state.pressed),
             "pairing_left": max(0, int(self.pairing_until - time.time())) if self.pairing_until else 0,
             "config": {k: self.cfg[k] for k in ("mapping", "auto_start", "rumble", "rumble_strength")},
+            "bits": self.bits(),
             "latency": self.latency(),
             "last_rumble": self.last_rumble,
             "log": list(self.logs)[-60:],
@@ -643,7 +729,11 @@ class Bridge:
             req = json.loads(data or b"{}")
             cmd = req.get("cmd")
             if cmd == "activate":
-                self.activate()
+                try:
+                    self.activate()
+                except Exception:
+                    self.cleanup_partial()
+                    raise
             elif cmd == "deactivate":
                 self.deactivate()
             elif cmd == "pair":
@@ -670,6 +760,22 @@ class Bridge:
                 if req["key"] in ("auto_start", "rumble", "rumble_strength"):
                     self.cfg[req["key"]] = req["value"]
                     self.save_config()
+            elif cmd == "test_input":
+                t = {k: req[k] for k in ("bit", "hat", "trigger", "back") if k in req}
+                t["until"] = time.time() + float(req.get("seconds", 0.6))
+                self.test = t
+                self.log("Diagnostico: enviando", {k: v for k, v in t.items() if k != "until"})
+                self.send_report()
+            elif cmd == "set_button_bit":
+                bb = self.cfg.setdefault("button_bits", {})
+                if req.get("bit"):
+                    bb[req["target"]] = int(req["bit"])
+                else:
+                    bb.pop(req["target"], None)
+                self.save_config()
+            elif cmd == "reset_button_bits":
+                self.cfg["button_bits"] = {}
+                self.save_config()
             elif cmd == "test_rumble":
                 self.rumble(80, 80, 600)
             resp = self.status() if cmd in (None, "status") else {"ok": True}
@@ -684,17 +790,23 @@ class Bridge:
 
     # ---------------------------------------------------------------- bucle principal
     def run(self):
+        if self.pending_save:
+            self.save_config()
         threading.Thread(target=self.ping_loop, daemon=True).start()
         if self.cfg.get("auto_start"):
             try:
                 self.activate()
             except Exception as err:
                 self.log("No se pudo activar al inicio:", err)
+                self.cleanup_partial()
         while self.running:
             now = time.time()
             if not self.pad and now >= self.pad_rescan_at:
                 self.pad = self.find_pad()
                 self.pad_rescan_at = now + 2
+            if self.test and now > self.test["until"]:
+                self.test = None
+                self.send_report()
             if self.pairing_until and now > self.pairing_until:
                 self.log("Fin del modo emparejamiento.")
                 self.stop_pairing()
@@ -708,7 +820,7 @@ class Bridge:
             for s in (self.ctrl_srv, self.ctrl, self.intr, self.pad):
                 if s:
                     watch.append(s)
-            ready, _, _ = select.select(watch, [], [], 0.5)
+            ready, _, _ = select.select(watch, [], [], 0.1 if self.test else 0.5)
 
             for src in ready:
                 if src is self.ipc:
