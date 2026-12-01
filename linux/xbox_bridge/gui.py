@@ -270,7 +270,8 @@ class App(Gtk.Window):
             ("bridge", "Puente (esta laptop)",
              "Desde que Linux recibe el botón hasta que sale por Bluetooth. Promedio y peor 5%."),
             ("bt", "Bluetooth hasta la TV",
-             "Estimado: la mitad del tiempo de ida y vuelta (ping L2CAP)."),
+             "Estimado: la mitad del ida y vuelta (ping L2CAP). Suele exagerar un poco: "
+             "la respuesta de la TV espera turno, tus botones no."),
             ("rate", "Envíos por segundo", "Reports mandados a la TV en el último segundo."),
         ]
         for i, (key, name, tip) in enumerate(rows):
@@ -309,8 +310,9 @@ class App(Gtk.Window):
             r["bridge"].set_text(f"{fmt(lat['bridge_avg'])}  (peor: {fmt(lat['bridge_p95'])})")
         else:
             r["bridge"].set_text("— (conecta a la TV y pulsa algo)")
-        r["bt"].set_text(fmt(lat["bt_rtt"] / 2) + f"  (ida y vuelta {fmt(lat['bt_rtt'])})"
-                         if "bt_rtt" in lat else "— (sin conexión)")
+        r["bt"].set_text(fmt(lat["bt_rtt"] / 2) + f"  (ida y vuelta {fmt(lat['bt_rtt'])}, "
+                         f"mín. {fmt(lat['bt_rtt_min'])})"
+                         if "bt_rtt" in lat else "— (sin conexión o midiendo)")
         r["rate"].set_text(str(lat.get("send_rate", 0)))
         total = lat.get("total")
         for c in ("good", "warn", "bad"):
