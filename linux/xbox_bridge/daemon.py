@@ -224,7 +224,8 @@ class Bridge:
         # Latencia
         self.lat_bridge = collections.deque(maxlen=300)   # ms: evento USB -> enviado
         self.pad_syn_times = collections.deque(maxlen=120)
-        self.bt_rtt = collections.deque(maxlen=10)        # ms: ida y vuelta Bluetooth
+        self.bt_rtt = collections.deque(maxlen=20)        # ms: ida y vuelta Bluetooth
+        self.bt_last_sample = 0
         self.sent_times = collections.deque(maxlen=500)
         self.last_rumble = None
         self.test = None          # diagnostico: {"bit"/"hat"/"trigger", "until"}
@@ -354,6 +355,13 @@ class Bridge:
             "RequireAuthorization": dbus.Boolean(False),
         }))
         self.ensure_class()
+        # Sin modos de ahorro (sniff/hold/park): anaden decenas de ms de latencia.
+        run(["hciconfig", "hci0", "lp", "RSWITCH"], timeout=5)
+        try:
+            with open("/sys/kernel/debug/bluetooth/hci0/idle_timeout", "w") as f:
+                f.write("0")  # que el kernel no entre solo en sniff al estar inactivo
+        except OSError:
+            pass
         self.agent = subprocess.Popen(["bt-agent", "-c", "NoInputNoOutput"],
                                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         self.ctrl_srv = self.listen(PSM_CTRL)
@@ -419,6 +427,22 @@ class Bridge:
         m = re.search(r"Class: 0x([0-9a-fA-F]{6})", out.stdout if out else "")
         self.log("Clase Bluetooth:", "0x" + m.group(1) if m else "desconocida")
 
+    def tune_link(self, addr):
+        """Mantiene el enlace con la TV siempre 'despierto' para minimizar la latencia."""
+        run(["hcitool", "lp", addr, "RSWITCH"], timeout=5)
+        out = run(["hcitool", "con"], timeout=5)
+        m = re.search(addr + r" handle (\d+)", out.stdout if out else "")
+        if m:
+            h = int(m.group(1))
+            # HCI Exit Sniff Mode (OGF 0x02, OCF 0x0004); si no estaba en sniff, no hace nada
+            run(["hcitool", "cmd", "0x02", "0x0004", f"0x{h & 0xFF:02x}", f"0x{h >> 8:02x}"],
+                timeout=5)
+        lp = run(["hcitool", "lp", addr], timeout=5)
+        role = re.search(addr + r".*?lm (\w+)", out.stdout if out else "")
+        self.log("Enlace optimizado:",
+                 (lp.stdout.strip() if lp and lp.stdout.strip() else "?"),
+                 f"(rol: {role.group(1).lower()})" if role else "")
+
     def listen(self, psm):
         s = socket.socket(socket.AF_BLUETOOTH, socket.SOCK_SEQPACKET, socket.BTPROTO_L2CAP)
         s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
@@ -464,6 +488,7 @@ class Bridge:
         if self.pairing_until:
             self.stop_pairing()
         self.log(f"Conectado a {name} ({addr}).")
+        self.tune_link(addr)
         self.send_report()
 
     def close_session(self, quiet=False, unplug=False):
@@ -658,17 +683,37 @@ class Bridge:
 
     # ---------------------------------------------------------------- latencia
     def ping_loop(self):
+        """Ping L2CAP continuo a la TV mientras haya conexion (1 por segundo)."""
         while self.running:
             addr = self.host_addr if self.ctrl else None
-            if addr:
-                try:
-                    out = subprocess.run(["l2ping", "-c", "1", "-s", "16", "-t", "2", addr], stdin=subprocess.DEVNULL,
-                                         capture_output=True, text=True, timeout=4).stdout
-                    m = re.search(r"time ([\d.]+)ms", out)
-                    if m:
-                        self.bt_rtt.append(float(m.group(1)))
-                except (subprocess.TimeoutExpired, OSError):
-                    pass
+            if not addr:
+                time.sleep(1)
+                continue
+            try:
+                proc = subprocess.Popen(["stdbuf", "-oL", "l2ping", "-s", "16", "-d", "1", "-t", "3", addr],
+                                        stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                        stderr=subprocess.STDOUT, text=True)
+            except OSError as err:
+                self.log("No se pudo medir el Bluetooth:", err)
+                time.sleep(10)
+                continue
+            fails = 0
+            for line in proc.stdout:
+                m = re.search(r"time ([\d.]+)ms", line)
+                if m:
+                    self.bt_rtt.append(float(m.group(1)))
+                    self.bt_last_sample = time.time()
+                elif "no response" in line.lower() or "error" in line.lower():
+                    fails += 1
+                    if fails <= 2:
+                        self.log("Ping Bluetooth:", line.strip())
+                if not self.ctrl or self.host_addr != addr or not self.running:
+                    break
+            proc.terminate()
+            try:
+                proc.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                proc.kill()
             time.sleep(2)
 
     def latency(self):
@@ -682,8 +727,9 @@ class Bridge:
             gaps = [b - a for a, b in zip(syn, syn[1:]) if 0 < b - a < 0.1]
             if gaps:
                 lat["pad_interval"] = statistics.median(gaps) * 1000
-        if self.bt_rtt and self.ctrl:
+        if self.bt_rtt and self.ctrl and time.time() - self.bt_last_sample < 10:
             lat["bt_rtt"] = statistics.median(self.bt_rtt)
+            lat["bt_rtt_min"] = min(self.bt_rtt)
         now = time.time()
         lat["send_rate"] = sum(1 for t in self.sent_times if now - t < 1)
         if "pad_interval" in lat and "bridge_avg" in lat and "bt_rtt" in lat:
