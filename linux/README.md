@@ -47,9 +47,16 @@ Pro Controller ──Bluetooth──▶ Teléfono Android ──USB (ADB)──�
 ```
 
 En la app, *Fuente del control → Teléfono por USB*. El control se empareja con el teléfono
-y el servicio lee sus eventos con `adb shell -tt getevent` (no hace falta instalar nada en el
-teléfono, solo activar la **Depuración USB**). Añade unos 8–11 ms frente al cable y no hay
-vibración. Probado con un Samsung Galaxy (Android 12+).
+y el servicio lee sus eventos por ADB (solo hace falta activar la **Depuración USB**).
+Añade unos 8–11 ms frente al cable y no hay vibración. Probado con un Samsung Galaxy (Android 12+).
+
+Para que el teléfono no reaccione a los botones (mover la pantalla, encenderse), el servicio
+copia al teléfono `android/padgrab`, un lector que reserva el mando en exclusiva con
+`EVIOCGRAB`. Si no se puede usar, vuelve a `getevent`. Para recompilarlo:
+
+```bash
+aarch64-linux-gnu-gcc -static -O2 -o linux/android/padgrab linux/android/padgrab.c
+```
 
 ## Desinstalar
 

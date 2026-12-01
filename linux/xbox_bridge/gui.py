@@ -509,8 +509,10 @@ class App(Gtk.Window):
                              "el Pro Controller con el teléfono: Ajustes → Bluetooth → mantén pulsado "
                              "el botón SYNC del control.",
             "lost": "Se perdió el control o el teléfono; reintentando…",
-            "ok": "Consejo: deja el teléfono cargando y con la pantalla bloqueada. "
-                  "En este modo no hay vibración.",
+            "ok": ("✓ Control reservado: el teléfono ya no reacciona a sus botones. "
+                   if ph.get("grabbed") else
+                   "⚠ El teléfono también recibe los botones del control. ")
+                  + "Deja el teléfono cargando. En este modo no hay vibración.",
         }
         self.phone_lbl.set_markup(f"<small>{hints.get(ph.get('state'), '')}</small>" if phone_mode else "")
         self.phone_lbl.set_visible(phone_mode)

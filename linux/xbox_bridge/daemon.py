@@ -159,6 +159,16 @@ GETEVENT_LINE = re.compile(
     r"\[\s*([\d.]+)\]\s+([0-9a-f]{4})\s+([0-9a-f]{4})\s+([0-9a-f]{8})")
 ABS_INFO = re.compile(r"([0-9a-f]{4})\s*:\s*value -?\d+, min (-?\d+), max (-?\d+)")
 STICK_CODES = (ec.ABS_X, ec.ABS_Y, ec.ABS_RX, ec.ABS_RY)
+PHONE_HELPER = "/data/local/tmp/padgrab"
+HERE = os.path.dirname(os.path.abspath(__file__))
+
+
+def local_helper():
+    """Ruta del binario padgrab (instalado en /opt o en el repo)."""
+    for path in (os.path.join(HERE, "padgrab"), os.path.join(HERE, "..", "android", "padgrab")):
+        if os.path.isfile(path):
+            return path
+    return None
 
 
 def parse_getevent_devices(text):
@@ -768,6 +778,25 @@ class Bridge:
                 self.log("Telefono:", msgs[state])
         self.phone_status = {"state": state, **extra}
 
+    def ensure_phone_helper(self):
+        """Copia padgrab al telefono si falta o cambio. Devuelve True si esta listo."""
+        local = local_helper()
+        if not local:
+            return False
+        import hashlib
+        with open(local, "rb") as f:
+            want = hashlib.sha1(f.read()).hexdigest()
+        out = self.adb("shell", "sha1sum", PHONE_HELPER)
+        if out and out.stdout.split()[:1] == [want]:
+            return True
+        push = self.adb("push", local, PHONE_HELPER, timeout=30)
+        chmod = self.adb("shell", "chmod", "755", PHONE_HELPER)
+        if push and push.returncode == 0 and chmod and chmod.returncode == 0:
+            self.log("Telefono: programa auxiliar instalado en el telefono.")
+            return True
+        self.log("Telefono: no se pudo copiar el programa auxiliar; uso getevent.")
+        return False
+
     def phone_loop(self):
         """Lee el Pro Controller emparejado al telefono via 'adb shell getevent'."""
         while self.running:
@@ -801,15 +830,27 @@ class Bridge:
                 time.sleep(2)
                 continue
             dev = devs[0]
-            # -tt fuerza una terminal: asi getevent entrega cada linea al instante
-            proc = subprocess.Popen(["adb", "shell", "-tt", "getevent", "-t", dev["path"]],
-                                    stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                                    stderr=subprocess.DEVNULL, text=True, env=ADB_ENV)
-            self.set_phone("ok", model=model, device=dev["name"])
+            if self.ensure_phone_helper():
+                # padgrab agarra el mando en exclusiva: Android deja de recibir sus botones
+                cmd = ["adb", "shell", PHONE_HELPER, dev["path"]]
+            else:
+                # Plan B: getevent (el telefono tambien reaccionara a los botones).
+                # -tt fuerza una terminal: asi getevent entrega cada linea al instante
+                cmd = ["adb", "shell", "-tt", "getevent", "-t", dev["path"]]
+            proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                    stderr=subprocess.STDOUT, text=True, env=ADB_ENV)
+            self.set_phone("ok", model=model, device=dev["name"], grabbed=False)
             batch = []
             for line in proc.stdout:
                 if self.source() != "phone" or not self.running:
                     break
+                if line.startswith("GRAB "):
+                    ok = line.startswith("GRAB ok")
+                    self.phone_status["grabbed"] = ok
+                    self.log("Telefono: control reservado en exclusiva (el telefono ya no "
+                             "reacciona a sus botones)." if ok else
+                             "Telefono: no se pudo reservar el control: " + line.strip())
+                    continue
                 m = GETEVENT_LINE.search(line)
                 if not m:
                     continue

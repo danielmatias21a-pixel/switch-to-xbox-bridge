@@ -18,6 +18,7 @@ echo "==> Copiando programa a /opt/xbox-bridge..."
 install -d /opt/xbox-bridge
 install -m 755 "$HERE/xbox_bridge/daemon.py" "$HERE/xbox_bridge/gui.py" /opt/xbox-bridge/
 install -m 644 "$HERE/xbox_bridge/common.py" /opt/xbox-bridge/
+install -m 755 "$HERE/android/padgrab" /opt/xbox-bridge/padgrab
 
 echo "==> Configuracion..."
 install -d /etc/xbox-bridge
