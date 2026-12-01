@@ -116,6 +116,19 @@ class App(Gtk.Window):
         self.pad_lbl = Gtk.Label(xalign=0, wrap=True)
         box.pack_start(self.pad_lbl, False, False, 0)
 
+        srow = Gtk.Box(spacing=12)
+        srow.pack_start(Gtk.Label(label="Fuente del control", xalign=0), False, False, 0)
+        self.source_combo = Gtk.ComboBoxText()
+        self.source_combo.append("usb", "Cable USB (menor latencia, con vibración)")
+        self.source_combo.append("phone", "Teléfono por USB (control inalámbrico)")
+        self.source_combo.connect("changed", lambda w: self.set_option("source", w.get_active_id()))
+        wheel_scrolls_page(self.source_combo)
+        srow.pack_end(self.source_combo, False, False, 0)
+        box.pack_start(srow, False, False, 0)
+        self.phone_lbl = Gtk.Label(xalign=0, wrap=True)
+        set_class(self.phone_lbl, "dim")
+        box.pack_start(self.phone_lbl, False, False, 0)
+
         row = Gtk.Box(spacing=12)
         row.pack_start(Gtk.Label(label="Modo mando", xalign=0), False, False, 0)
         self.active_sw = Gtk.Switch()
@@ -314,6 +327,8 @@ class App(Gtk.Window):
                          f"mín. {fmt(lat['bt_rtt_min'])})"
                          if "bt_rtt" in lat else "— (sin conexión o midiendo)")
         r["rate"].set_text(str(lat.get("send_rate", 0)))
+        if "phone_est" in lat:
+            r["pad"].set_text(r["pad"].get_text() + f"  + ~{lat['phone_est']:.0f} ms teléfono (estimado)")
         total = lat.get("total")
         for c in ("good", "warn", "bad"):
             set_class(self.lat_total, c, False)
@@ -474,9 +489,32 @@ class App(Gtk.Window):
         host = st.get("host")
         self.host_lbl.set_text(f"TV guardada: {host['name']}  ({host['addr']})" if host
                                else "TV guardada: ninguna")
-        self.pad_lbl.set_markup(
-            f"Control: <b>{GLib.markup_escape_text(st['pad'])}</b> ✓" if st["pad"]
-            else "Control: <b>no detectado</b> — conecta el Pro Controller por USB")
+        phone_mode = st.get("source") == "phone"
+        if st["pad"]:
+            self.pad_lbl.set_markup(f"Control: <b>{GLib.markup_escape_text(st['pad'])}</b> ✓")
+        elif phone_mode:
+            self.pad_lbl.set_markup("Control: <b>esperando al teléfono</b>")
+        else:
+            self.pad_lbl.set_markup("Control: <b>no detectado</b> — conecta el Pro Controller por USB")
+        if self.source_combo.get_active_id() != st.get("source", "usb"):
+            self.source_combo.set_active_id(st.get("source", "usb"))
+        ph = st.get("phone") or {}
+        hints = {
+            "no_adb": "⚠ Falta instalar ADB. Ejecuta de nuevo el instalador de la app.",
+            "no_device": "1) En el teléfono activa Opciones de desarrollador → <b>Depuración USB</b>.\n"
+                         "2) Conecta el teléfono a la laptop con un cable USB de datos.",
+            "unauthorized": "📱 Mira la pantalla del teléfono y pulsa <b>Permitir</b> "
+                            "(marca «Permitir siempre desde este equipo»).",
+            "no_controller": f"📱 {GLib.markup_escape_text(ph.get('model', 'Teléfono'))} listo. Ahora empareja "
+                             "el Pro Controller con el teléfono: Ajustes → Bluetooth → mantén pulsado "
+                             "el botón SYNC del control.",
+            "lost": "Se perdió el control o el teléfono; reintentando…",
+            "ok": "Consejo: deja el teléfono cargando y con la pantalla bloqueada. "
+                  "En este modo no hay vibración.",
+        }
+        self.phone_lbl.set_markup(f"<small>{hints.get(ph.get('state'), '')}</small>" if phone_mode else "")
+        self.phone_lbl.set_visible(phone_mode)
+        self.rumble_chk.set_sensitive(not phone_mode)
 
         active, connected = st["active"], st["state"] == "connected"
         self.active_sw.set_active(active)

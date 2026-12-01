@@ -12,6 +12,7 @@ import os
 import queue
 import re
 import select
+import shutil
 import signal
 import socket
 import statistics
@@ -119,11 +120,14 @@ HAT_TABLE = {(0, -1): 1, (1, -1): 2, (1, 0): 3, (1, 1): 4,
              (0, 1): 5, (-1, 1): 6, (-1, 0): 7, (-1, -1): 8}
 
 
-def run(cmd, timeout=20):
+ADB_ENV = dict(os.environ, HOME=os.environ.get("HOME") or "/root")
+
+
+def run(cmd, timeout=20, env=None):
     """Ejecuta un comando sin terminal y sin poder quedarse colgado."""
     try:
         return subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True,
-                              text=True, timeout=timeout)
+                              text=True, timeout=timeout, env=env)
     except subprocess.TimeoutExpired:
         print("Tiempo agotado:", " ".join(cmd), flush=True)
         return None
@@ -138,6 +142,50 @@ def code_name(code):
                 return n
         return name[0]
     return name
+
+
+class PhoneEvent:
+    """Evento leido del telefono con 'getevent' (misma interfaz que un evento evdev)."""
+    __slots__ = ("type", "code", "value", "ts", "arrival")
+
+    def __init__(self, type_, code, value, ts, arrival):
+        self.type, self.code, self.value, self.ts, self.arrival = type_, code, value, ts, arrival
+
+    def timestamp(self):
+        return self.ts
+
+
+GETEVENT_LINE = re.compile(
+    r"\[\s*([\d.]+)\]\s+([0-9a-f]{4})\s+([0-9a-f]{4})\s+([0-9a-f]{8})")
+ABS_INFO = re.compile(r"([0-9a-f]{4})\s*:\s*value -?\d+, min (-?\d+), max (-?\d+)")
+STICK_CODES = (ec.ABS_X, ec.ABS_Y, ec.ABS_RX, ec.ABS_RY)
+
+
+def parse_getevent_devices(text):
+    """Lista de dispositivos de 'getevent -p': [{'path', 'name', 'abs': {code: (min, max)}}]."""
+    devices, cur = [], None
+    for line in text.splitlines():
+        m = re.match(r"add device \d+: (\S+)", line)
+        if m:
+            cur = {"path": m.group(1), "name": "", "abs": {}}
+            devices.append(cur)
+            continue
+        if cur is None:
+            continue
+        m = re.search(r'name:\s+"(.*)"', line)
+        if m:
+            cur["name"] = m.group(1)
+        for m in ABS_INFO.finditer(line):
+            cur["abs"][int(m.group(1), 16)] = (int(m.group(2)), int(m.group(3)))
+    return devices
+
+
+def scale_axis(value, lo, hi):
+    """Lleva un eje con rango [lo, hi] al rango del Pro Controller por USB (+-32767)."""
+    if (lo, hi) == (-32767, 32767) or hi <= lo:
+        return value
+    mid, half = (lo + hi) / 2, (hi - lo) / 2
+    return int(max(-32767, min(32767, (value - mid) / half * 32767)))
 
 
 class PadState:
@@ -229,6 +277,10 @@ class Bridge:
         self.sent_times = collections.deque(maxlen=500)
         self.last_rumble = None
         self.test = None          # diagnostico: {"bit"/"hat"/"trigger", "until"}
+        self.pad_last_event = 0
+        self.phone_q = queue.Queue()
+        self.phone_status = {"state": "off"}
+        self.unknown_keys = set()
         self.ipc = self.open_ipc()
 
     # ---------------------------------------------------------------- utilidades
@@ -599,7 +651,7 @@ class Bridge:
 
     def rumble(self, strong, weak, ms):
         """strong/weak en 0..100."""
-        if not self.pad:
+        if not self.pad or self.source() != "usb":
             return
         try:
             if self.ff_id is not None:
@@ -662,16 +714,30 @@ class Bridge:
             self.state = PadState()
             self.send_report()
             return
+        self.process_events(events)
+
+    def source(self):
+        return self.cfg.get("source", "usb")
+
+    def process_events(self, events, phone=False):
+        """Aplica eventos del control (USB o telefono) y manda el report a la TV."""
         changed = False
         home_pressed = False
+        self.pad_last_event = time.time()
         for e in events:
             if e.type == ec.EV_SYN and e.code == ec.SYN_REPORT:
                 self.pad_syn_times.append(e.timestamp())
                 if changed:
-                    self.send_report(e.timestamp())
+                    # Por telefono el reloj es otro: medimos desde que llego a la laptop
+                    self.send_report(e.arrival if phone else e.timestamp())
                     changed = False
             elif self.state.update(e):
                 changed = True
+                if e.type == ec.EV_KEY:
+                    name = code_name(e.code)
+                    if name not in self.cfg["mapping"] and name not in self.unknown_keys:
+                        self.unknown_keys.add(name)
+                        self.log(f"Boton sin mapear recibido: {name} (codigo {e.code})")
                 if e.type == ec.EV_KEY and e.code == ec.BTN_MODE and e.value == 1:
                     home_pressed = True
         if changed:
@@ -680,6 +746,94 @@ class Bridge:
         if home_pressed and self.active and not self.ctrl and not self.connecting:
             self.log("HOME pulsado: intentando reconectar con la TV...")
             self.schedule_reconnect(tries=2)
+
+    # ---------------------------------------------------------------- telefono (ADB)
+    def pad_name(self):
+        if self.source() == "phone":
+            ph = self.phone_status
+            return f"Pro Controller vía {ph.get('model', 'teléfono')}" if ph["state"] == "ok" else None
+        return self.pad.name if self.pad else None
+
+    def adb(self, *args, timeout=10):
+        return run(["adb", *args], timeout=timeout, env=ADB_ENV)
+
+    def set_phone(self, state, **extra):
+        if self.phone_status.get("state") != state:
+            msgs = {"no_adb": "ADB no esta instalado.",
+                    "no_device": "Esperando un telefono por USB (con Depuracion USB activada).",
+                    "unauthorized": "Acepta 'Permitir depuracion USB' en el telefono.",
+                    "no_controller": "Telefono listo; empareja el Pro Controller con el telefono.",
+                    "ok": "Leyendo el Pro Controller desde el telefono."}
+            if state in msgs:
+                self.log("Telefono:", msgs[state])
+        self.phone_status = {"state": state, **extra}
+
+    def phone_loop(self):
+        """Lee el Pro Controller emparejado al telefono via 'adb shell getevent'."""
+        while self.running:
+            if self.source() != "phone":
+                if self.phone_status["state"] != "off":
+                    self.phone_status = {"state": "off"}
+                time.sleep(1)
+                continue
+            if not shutil.which("adb"):
+                self.set_phone("no_adb")
+                time.sleep(5)
+                continue
+            out = self.adb("devices")
+            rows = [ln.split("\t") for ln in (out.stdout if out else "").splitlines()[1:]
+                    if "\t" in ln]
+            if not rows:
+                self.set_phone("no_device")
+                time.sleep(2)
+                continue
+            if rows[0][1] != "device":
+                self.set_phone("unauthorized" if rows[0][1] == "unauthorized" else "no_device")
+                time.sleep(2)
+                continue
+            mo = self.adb("shell", "getprop", "ro.product.model")
+            model = (mo.stdout.strip() if mo else "") or "teléfono"
+            info = self.adb("shell", "getevent", "-p")
+            devs = [d for d in parse_getevent_devices(info.stdout if info else "")
+                    if "Pro Controller" in d["name"] and "IMU" not in d["name"]]
+            if not devs:
+                self.set_phone("no_controller", model=model)
+                time.sleep(2)
+                continue
+            dev = devs[0]
+            # -tt fuerza una terminal: asi getevent entrega cada linea al instante
+            proc = subprocess.Popen(["adb", "shell", "-tt", "getevent", "-t", dev["path"]],
+                                    stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                    stderr=subprocess.DEVNULL, text=True, env=ADB_ENV)
+            self.set_phone("ok", model=model, device=dev["name"])
+            batch = []
+            for line in proc.stdout:
+                if self.source() != "phone" or not self.running:
+                    break
+                m = GETEVENT_LINE.search(line)
+                if not m:
+                    continue
+                t, c, v = int(m.group(2), 16), int(m.group(3), 16), int(m.group(4), 16)
+                if v >= 1 << 31:
+                    v -= 1 << 32
+                if t == ec.EV_ABS and c in STICK_CODES and c in dev["abs"]:
+                    v = scale_axis(v, *dev["abs"][c])
+                batch.append(PhoneEvent(t, c, v, float(m.group(1)), time.time()))
+                if t == ec.EV_SYN and c == ec.SYN_REPORT:
+                    self.phone_q.put(batch)
+                    batch = []
+                    self.wake()
+            proc.terminate()
+            try:
+                proc.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+            if self.source() == "phone" and self.running:
+                self.log("Telefono: se perdio la conexion con el control o el telefono.")
+                self.phone_q.put("reset")   # el bucle principal suelta todos los botones
+                self.wake()
+                self.phone_status = {"state": "lost"}
+                time.sleep(1)
 
     # ---------------------------------------------------------------- latencia
     def ping_loop(self):
@@ -723,7 +877,7 @@ class Bridge:
             lat["bridge_avg"] = statistics.fmean(vals)
             lat["bridge_p95"] = vals[int(len(vals) * 0.95) - 1] if len(vals) > 1 else vals[0]
         syn = list(self.pad_syn_times)
-        if len(syn) > 10 and time.time() - syn[-1] < 2:
+        if len(syn) > 10 and time.time() - self.pad_last_event < 2:
             gaps = [b - a for a, b in zip(syn, syn[1:]) if 0 < b - a < 0.1]
             if gaps:
                 lat["pad_interval"] = statistics.median(gaps) * 1000
@@ -732,8 +886,12 @@ class Bridge:
             lat["bt_rtt_min"] = min(self.bt_rtt)
         now = time.time()
         lat["send_rate"] = sum(1 for t in self.sent_times if now - t < 1)
+        if self.source() == "phone":
+            # Bluetooth control->telefono + ADB por USB: no se puede medir, se estima
+            lat["phone_est"] = 5.0
         if "pad_interval" in lat and "bridge_avg" in lat and "bt_rtt" in lat:
-            lat["total"] = lat["pad_interval"] / 2 + lat["bridge_avg"] + lat["bt_rtt"] / 2
+            lat["total"] = (lat["pad_interval"] / 2 + lat["bridge_avg"] + lat["bt_rtt"] / 2
+                            + lat.get("phone_est", 0))
         return lat
 
     # ---------------------------------------------------------------- IPC con la app
@@ -753,10 +911,13 @@ class Bridge:
             "state": state,
             "active": self.active,
             "host": host,
-            "pad": self.pad.name if self.pad else None,
+            "pad": self.pad_name(),
+            "source": self.source(),
+            "phone": self.phone_status,
             "pressed": sorted(self.state.pressed),
             "pairing_left": max(0, int(self.pairing_until - time.time())) if self.pairing_until else 0,
-            "config": {k: self.cfg[k] for k in ("mapping", "auto_start", "rumble", "rumble_strength")},
+            "config": {k: self.cfg.get(k) for k in ("mapping", "auto_start", "rumble",
+                                                     "rumble_strength", "source")},
             "bits": self.bits(),
             "latency": self.latency(),
             "last_rumble": self.last_rumble,
@@ -803,9 +964,13 @@ class Bridge:
                 self.save_config()
                 self.send_report()
             elif cmd == "set_option":
-                if req["key"] in ("auto_start", "rumble", "rumble_strength"):
+                if req["key"] in ("auto_start", "rumble", "rumble_strength", "source"):
                     self.cfg[req["key"]] = req["value"]
                     self.save_config()
+                    if req["key"] == "source":
+                        self.log("Fuente del control:", req["value"])
+                        self.state = PadState()   # soltar todo al cambiar de fuente
+                        self.send_report()
             elif cmd == "test_input":
                 t = {k: req[k] for k in ("bit", "hat", "trigger", "back") if k in req}
                 t["until"] = time.time() + float(req.get("seconds", 0.6))
@@ -839,6 +1004,7 @@ class Bridge:
         if self.pending_save:
             self.save_config()
         threading.Thread(target=self.ping_loop, daemon=True).start()
+        threading.Thread(target=self.phone_loop, daemon=True).start()
         if self.cfg.get("auto_start"):
             try:
                 self.activate()
@@ -863,7 +1029,8 @@ class Bridge:
                 self.connect_thread(self.cfg["host"]["addr"])
 
             watch = [self.ipc, self.wake_r]
-            for s in (self.ctrl_srv, self.ctrl, self.intr, self.pad):
+            for s in (self.ctrl_srv, self.ctrl, self.intr,
+                      self.pad if self.source() == "usb" else None):
                 if s:
                     watch.append(s)
             ready, _, _ = select.select(watch, [], [], 0.1 if self.test else 0.5)
@@ -911,6 +1078,14 @@ class Bridge:
                         self.handle_output(data[1:])
                 elif src is self.pad and self.pad:
                     self.read_pad()
+
+            while not self.phone_q.empty():
+                batch = self.phone_q.get()
+                if batch == "reset":
+                    self.state = PadState()
+                    self.send_report()
+                elif self.source() == "phone":
+                    self.process_events(batch, phone=True)
 
             while not self.results.empty():
                 res = self.results.get()

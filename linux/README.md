@@ -40,6 +40,17 @@ Luego abre **Switch → Xbox Bridge** desde el escritorio o el menú.
 
 El control va por **USB** para que el único adaptador Bluetooth quede libre para la TV.
 
+### Modo inalámbrico: control vía teléfono
+
+```
+Pro Controller ──Bluetooth──▶ Teléfono Android ──USB (ADB)──▶ Laptop ──Bluetooth──▶ TV
+```
+
+En la app, *Fuente del control → Teléfono por USB*. El control se empareja con el teléfono
+y el servicio lee sus eventos con `adb shell -tt getevent` (no hace falta instalar nada en el
+teléfono, solo activar la **Depuración USB**). Añade unos 8–11 ms frente al cable y no hay
+vibración. Probado con un Samsung Galaxy (Android 12+).
+
 ## Desinstalar
 
 ```bash

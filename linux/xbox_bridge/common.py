@@ -64,6 +64,7 @@ DEFAULT_CONFIG = {
     "auto_start": True,      # activar el modo mando al encender la laptop
     "rumble": True,          # reenviar la vibracion de la TV al Pro Controller
     "rumble_strength": 100,  # %
+    "source": "usb",         # "usb" (cable) o "phone" (Bluetooth del telefono via ADB)
     "host": None,            # {"addr": "...", "name": "..."} ultima TV emparejada
     "gui_group": None,       # grupo con permiso para usar la app
     "button_bits": {},       # correcciones de posicion de boton HID para la TV
