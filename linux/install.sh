@@ -8,7 +8,7 @@ USER_GROUP=$(id -gn "$USER_NAME")
 HERE="$(cd "$(dirname "$0")" && pwd)"
 
 echo "==> Instalando dependencias..."
-apt-get install -y bluez bluez-tools python3-dbus python3-evdev python3-gi gir1.2-gtk-3.0 >/dev/null
+apt-get install -y bluez bluez-tools python3-dbus python3-evdev python3-gi gir1.2-gtk-3.0 adb >/dev/null
 
 echo "==> Deteniendo pruebas anteriores (si las hay)..."
 systemctl stop xbox-bridge 2>/dev/null || true

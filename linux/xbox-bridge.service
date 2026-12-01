@@ -6,6 +6,7 @@ Wants=bluetooth.service
 [Service]
 ExecStart=/usr/bin/python3 /opt/xbox-bridge/daemon.py
 RuntimeDirectory=xbox-bridge
+Environment=HOME=/root
 Restart=on-failure
 RestartSec=3
 TimeoutStopSec=20
