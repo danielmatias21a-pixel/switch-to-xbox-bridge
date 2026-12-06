@@ -1,15 +1,17 @@
 /*
  * padgrab: lector exclusivo del mando para Android (se ejecuta via `adb shell`).
  *
- *   padgrab /dev/input/eventN
+ *   padgrab /dev/input/eventN [/dev/input/eventM ...]
  *
- * - Abre el dispositivo y lo "agarra" (EVIOCGRAB): Android deja de recibir sus
+ * - Abre los dispositivos y los "agarra" (EVIOCGRAB): Android deja de recibir sus
  *   eventos, asi el mando no mueve cosas ni enciende la pantalla del telefono.
+ *   (Varios dispositivos: p.ej. el mando y sus botones de sistema "Consumer Control".)
  * - Escribe cada evento en stdout con el formato de `getevent -t`:
  *       [   segundos.microsegundos] TTTT CCCC VVVVVVVV
  *   y vacia el buffer en cada SYN_REPORT (sin retrasos).
  * - Lee ordenes por stdin:  "R <fuerte 0-65535> <debil 0-65535> <ms>\n"  -> vibracion.
- * - Mensajes de estado por stderr ("GRAB ok", "GRAB fail ...").
+ * - Mensajes de estado por stderr ("GRAB ok <ruta>", "GRAB fail <ruta> ...").
+ * - La vibracion se aplica al primer dispositivo.
  *
  * Compilar:  aarch64-linux-gnu-gcc -static -O2 -o padgrab padgrab.c
  */
@@ -23,7 +25,9 @@
 #include <sys/ioctl.h>
 #include <unistd.h>
 
-static int fd = -1;
+#define MAX_DEVS 8
+
+static int fd = -1;  /* primer dispositivo: el que vibra */
 static int effect_id = -1;
 
 static void rumble(int strong, int weak, int ms) {
@@ -56,41 +60,61 @@ static void rumble(int strong, int weak, int ms) {
 
 int main(int argc, char **argv) {
     if (argc < 2) {
-        fprintf(stderr, "uso: %s /dev/input/eventN\n", argv[0]);
+        fprintf(stderr, "uso: %s /dev/input/eventN [/dev/input/eventM ...]\n", argv[0]);
         return 2;
     }
-    fd = open(argv[1], O_RDWR);
-    if (fd < 0) {
-        fd = open(argv[1], O_RDONLY);  /* sin escritura: no habra vibracion */
-        if (fd < 0) {
-            fprintf(stderr, "OPEN fail %s\n", strerror(errno));
-            return 1;
+    int ndev = argc - 1 > MAX_DEVS ? MAX_DEVS : argc - 1;
+    /* fds[0] = stdin (ordenes); fds[1..ndev] = dispositivos */
+    struct pollfd fds[MAX_DEVS + 1];
+    fds[0].fd = STDIN_FILENO;
+    fds[0].events = POLLIN;
+    for (int d = 0; d < ndev; d++) {
+        const char *path = argv[d + 1];
+        int f = open(path, O_RDWR);
+        if (f < 0) {
+            f = open(path, O_RDONLY);  /* sin escritura: no habra vibracion */
+            if (f < 0) {
+                fprintf(stderr, "OPEN fail %s %s\n", path, strerror(errno));
+                return 1;
+            }
+            if (d == 0)
+                fprintf(stderr, "RUMBLE unavailable (read-only)\n");
         }
-        fprintf(stderr, "RUMBLE unavailable (read-only)\n");
+        if (ioctl(f, EVIOCGRAB, (void *)1) == 0)
+            fprintf(stderr, "GRAB ok %s\n", path);
+        else
+            fprintf(stderr, "GRAB fail %s %s\n", path, strerror(errno));
+        fds[d + 1].fd = f;
+        fds[d + 1].events = POLLIN;
+        if (d == 0)
+            fd = f;
     }
-    if (ioctl(fd, EVIOCGRAB, (void *)1) == 0)
-        fprintf(stderr, "GRAB ok\n");
-    else
-        fprintf(stderr, "GRAB fail %s\n", strerror(errno));
     fflush(stderr);
 
-    struct pollfd fds[2] = {{fd, POLLIN, 0}, {STDIN_FILENO, POLLIN, 0}};
     char line[128];
     size_t used = 0;
     int stdin_open = 1;
     for (;;) {
-        if (poll(fds, stdin_open ? 2 : 1, -1) < 0) {
+        fds[0].fd = stdin_open ? STDIN_FILENO : -1;  /* fd negativo: poll lo ignora */
+        if (poll(fds, (nfds_t)ndev + 1, -1) < 0) {
             if (errno == EINTR)
                 continue;
             break;
         }
-        if (fds[0].revents & (POLLERR | POLLHUP | POLLNVAL))
-            break;  /* el mando se desconecto */
-        if (fds[0].revents & POLLIN) {
-            struct input_event ev[64];
-            ssize_t n = read(fd, ev, sizeof ev);
-            if (n <= 0)
+        int gone = 0;
+        for (int d = 1; d <= ndev; d++) {
+            if (fds[d].revents & (POLLERR | POLLHUP | POLLNVAL)) {
+                gone = 1;  /* el mando se desconecto */
                 break;
+            }
+            if (!(fds[d].revents & POLLIN))
+                continue;
+            struct input_event ev[64];
+            ssize_t n = read(fds[d].fd, ev, sizeof ev);
+            if (n <= 0) {
+                gone = 1;
+                break;
+            }
             for (size_t i = 0; i < (size_t)n / sizeof ev[0]; i++) {
                 printf("[%8ld.%06ld] %04x %04x %08x\n", (long)ev[i].input_event_sec,
                        (long)ev[i].input_event_usec, ev[i].type, ev[i].code,
@@ -100,7 +124,9 @@ int main(int argc, char **argv) {
             }
             fflush(stdout);
         }
-        if (stdin_open && (fds[1].revents & (POLLIN | POLLHUP))) {
+        if (gone)
+            break;
+        if (stdin_open && (fds[0].revents & (POLLIN | POLLHUP))) {
             ssize_t n = read(STDIN_FILENO, line + used, sizeof line - 1 - used);
             if (n <= 0) {
                 stdin_open = 0;  /* sin ordenes: seguimos leyendo el mando */
@@ -123,6 +149,7 @@ int main(int argc, char **argv) {
     }
     if (effect_id >= 0)
         ioctl(fd, EVIOCRMFF, effect_id);
-    close(fd);
+    for (int d = 1; d <= ndev; d++)
+        close(fds[d].fd);
     return 0;
 }
