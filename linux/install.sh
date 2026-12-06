@@ -35,6 +35,11 @@ PY
 
 echo "==> Servicio del sistema..."
 install -m 644 "$HERE/xbox-bridge.service" /etc/systemd/system/xbox-bridge.service
+# App del telefono: dejar pasar su trafico UDP si el cortafuegos esta activo
+if command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -q "Status: active"; then
+    ufw allow 39393/udp comment "xbox-bridge app del telefono" >/dev/null
+fi
+
 systemctl daemon-reload
 systemctl enable --now xbox-bridge
 

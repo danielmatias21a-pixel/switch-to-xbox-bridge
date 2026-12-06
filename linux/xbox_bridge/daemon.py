@@ -11,11 +11,13 @@ import json
 import os
 import queue
 import re
+import secrets
 import select
 import shutil
 import signal
 import socket
 import statistics
+import struct
 import subprocess
 import sys
 import threading
@@ -27,8 +29,14 @@ from evdev import ecodes as ec
 from evdev import ff
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from common import (CONFIG_PATH, DEFAULT_CONFIG, LAYOUT_VERSION,  # noqa: E402
-                    PRESET_POSITIONAL, SOCKET_PATH, XBOX_BUTTON_BITS)
+from common import (APP_BUTTONS, APP_PORT, CONFIG_PATH, DEFAULT_CONFIG,  # noqa: E402
+                    LAYOUT_VERSION, PRESET_POSITIONAL, PRESET_XBOX_HID, SOCKET_PATH,
+                    XBOX_BUTTON_BITS, profile_for)
+
+# Protocolo UDP con la app del telefono (ver android-app/README.md)
+APP_MAGIC = b"XB1"
+#  magic+tipo, token, secuencia, t_evento(ms), flags, botones, LX LY RX RY, LT RT, hatX hatY
+APP_INPUT = struct.Struct("<4s8sIIBIhhhhHHbb")
 
 PSM_CTRL = 0x11
 PSM_INTR = 0x13
@@ -158,7 +166,6 @@ class PhoneEvent:
 GETEVENT_LINE = re.compile(
     r"\[\s*([\d.]+)\]\s+([0-9a-f]{4})\s+([0-9a-f]{4})\s+([0-9a-f]{8})")
 ABS_INFO = re.compile(r"([0-9a-f]{4})\s*:\s*value -?\d+, min (-?\d+), max (-?\d+)")
-STICK_CODES = (ec.ABS_X, ec.ABS_Y, ec.ABS_RX, ec.ABS_RY)
 PHONE_HELPER = "/data/local/tmp/padgrab"
 HERE = os.path.dirname(os.path.abspath(__file__))
 
@@ -172,19 +179,28 @@ def local_helper():
 
 
 def parse_getevent_devices(text):
-    """Lista de dispositivos de 'getevent -p': [{'path', 'name', 'abs': {code: (min, max)}}]."""
-    devices, cur = [], None
+    """Dispositivos de 'getevent -p': [{'path', 'name', 'keys': {codigos}, 'abs': {codigo: (min, max)}}]."""
+    devices, cur, section = [], None, None
     for line in text.splitlines():
         m = re.match(r"add device \d+: (\S+)", line)
         if m:
-            cur = {"path": m.group(1), "name": "", "abs": {}}
+            cur = {"path": m.group(1), "name": "", "keys": set(), "abs": {}}
             devices.append(cur)
+            section = None
             continue
         if cur is None:
             continue
         m = re.search(r'name:\s+"(.*)"', line)
         if m:
             cur["name"] = m.group(1)
+            continue
+        m = re.match(r"\s+([A-Z]+) \([0-9a-f]{4}\):(.*)", line)
+        if m:
+            section, line = m.group(1), m.group(2)
+        elif not line.startswith("        "):
+            section = None
+        if section == "KEY":
+            cur["keys"].update(int(tok, 16) for tok in re.findall(r"\b[0-9a-f]{4}\b", line))
         for m in ABS_INFO.finditer(line):
             cur["abs"][int(m.group(1), 16)] = (int(m.group(2)), int(m.group(3)))
     return devices
@@ -198,9 +214,23 @@ def scale_axis(value, lo, hi):
     return int(max(-32767, min(32767, (value - mid) / half * 32767)))
 
 
+def wifi_warning():
+    """En laptops con chip WiFi+Bluetooth combinado (p.ej. Realtek RTL8723BE) el driver WiFi
+    controla la antena compartida: con el WiFi apagado o desconectado el Bluetooth se queda sordo."""
+    try:
+        for dev in os.listdir("/sys/class/net"):
+            if os.path.isdir(f"/sys/class/net/{dev}/wireless"):
+                with open(f"/sys/class/net/{dev}/operstate") as f:
+                    return f.read().strip() != "up"
+    except OSError:
+        pass
+    return False
+
+
 class PadState:
     def __init__(self):
         self.axes = {ec.ABS_X: 0, ec.ABS_Y: 0, ec.ABS_RX: 0, ec.ABS_RY: 0}
+        self.triggers = {ec.ABS_BRAKE: 0, ec.ABS_GAS: 0}   # gatillos analogicos 0..1023
         self.hat_x = self.hat_y = 0
         self.pressed = set()
 
@@ -215,6 +245,8 @@ class PadState:
         if e.type == ec.EV_ABS:
             if e.code in self.axes:
                 self.axes[e.code] = e.value
+            elif e.code in self.triggers:
+                self.triggers[e.code] = e.value
             elif e.code == ec.ABS_HAT0X:
                 self.hat_x = e.value
             elif e.code == ec.ABS_HAT0Y:
@@ -248,8 +280,8 @@ class PadState:
         r = bytearray()
         for code in (ec.ABS_X, ec.ABS_Y, ec.ABS_RX, ec.ABS_RY):
             r += max(0, min(65535, self.axes[code] + 32768)).to_bytes(2, "little")
-        r += (1023 if lt else 0).to_bytes(2, "little")
-        r += (1023 if rt else 0).to_bytes(2, "little")
+        r += (1023 if lt else self.triggers[ec.ABS_BRAKE]).to_bytes(2, "little")
+        r += (1023 if rt else self.triggers[ec.ABS_GAS]).to_bytes(2, "little")
         r.append(hat)
         r += buttons.to_bytes(2, "little")
         r.append(1 if back else 0)
@@ -291,6 +323,16 @@ class Bridge:
         self.phone_q = queue.Queue()
         self.phone_status = {"state": "off"}
         self.unknown_keys = set()
+        self.phone_serial = None
+        self.phone_proc = None
+        self.wifi_rtt = collections.deque(maxlen=50)      # ms: ping laptop <-> telefono
+        self.wifi_last_sample = 0
+        self.app = {}                 # ultima app vista: addr, last, device, rtt...
+        self.app_last_report = None
+        self.app_pair_attempts = []
+        self.dropped_reports = 0
+        self.report_pending = False
+        self.app_sock = self.open_app_socket()
         self.ipc = self.open_ipc()
 
     # ---------------------------------------------------------------- utilidades
@@ -306,6 +348,7 @@ class Bridge:
                 saved = json.load(f)
             cfg.update(saved)
             cfg["mapping"] = dict(DEFAULT_CONFIG["mapping"], **saved.get("mapping", {}))
+            cfg["mapping_xbox"] = dict(PRESET_XBOX_HID, **saved.get("mapping_xbox", {}))
         except (OSError, ValueError):
             pass
         if cfg.get("layout_version", 0) < LAYOUT_VERSION:
@@ -499,6 +542,14 @@ class Bridge:
             # HCI Exit Sniff Mode (OGF 0x02, OCF 0x0004); si no estaba en sniff, no hace nada
             run(["hcitool", "cmd", "0x02", "0x0004", f"0x{h & 0xFF:02x}", f"0x{h >> 8:02x}"],
                 timeout=5)
+            if self.cfg.get("bt_qos", True):
+                # HCI QoS Setup (OGF 0x02, OCF 0x0007): servicio garantizado con latencia de
+                # 1250 us -> el chip atiende este enlace lo antes posible (mismo truco que usan
+                # los mandos/ratones de juego). Si el chip no lo admite, no pasa nada.
+                le32 = lambda v: [f"0x{(v >> (8 * i)) & 0xFF:02x}" for i in range(4)]
+                run(["hcitool", "cmd", "0x02", "0x0007", f"0x{h & 0xFF:02x}", f"0x{h >> 8:02x}",
+                     "0x00", "0x02"] + le32(2000) + le32(0xFFFFFFFF) + le32(1250) + le32(0xFFFFFFFF),
+                    timeout=5)
         lp = run(["hcitool", "lp", addr], timeout=5)
         role = re.search(addr + r".*?lm (\w+)", out.stdout if out else "")
         self.log("Enlace optimizado:",
@@ -661,6 +712,14 @@ class Bridge:
 
     def rumble(self, strong, weak, ms):
         """strong/weak en 0..100."""
+        if self.source() == "app":
+            # El Kishi no tiene motor: vibra el telefono
+            on = self.cfg.get("rumble", True)
+            k = self.cfg.get("rumble_strength", 100) / 100
+            self.app_send(APP_MAGIC + b"V" + struct.pack(
+                "<BBH", int(min(strong, 100) * k) if on else 0,
+                int(min(weak, 100) * k) if on else 0, min(ms, 65535)))
+            return
         if not self.pad or self.source() != "usb":
             return
         try:
@@ -683,19 +742,37 @@ class Bridge:
     def bits(self):
         return dict(XBOX_BUTTON_BITS, **self.cfg.get("button_bits", {}))
 
+    def profile(self):
+        if self.source() == "app":
+            return "xbox"
+        if self.source() == "phone":
+            return self.phone_status.get("profile", "pro")
+        return "pro"
+
+    def mapping(self, profile=None):
+        return self.cfg["mapping_xbox" if (profile or self.profile()) == "xbox" else "mapping"]
+
     def make_report(self):
-        return self.state.report(self.cfg["mapping"], self.bits(), self.test)
+        return self.state.report(self.mapping(), self.bits(), self.test)
 
     def send_report(self, event_time=None):
         if not self.intr:
+            self.report_pending = False
             return
         try:
-            self.intr.send(b"\xa1\x01" + self.make_report())
+            self.intr.send(b"\xa1\x01" + self.make_report(), socket.MSG_DONTWAIT)
+        except BlockingIOError:
+            # El enlace va atascado (interferencia): descartar este report en vez de
+            # bloquear todo el servicio; el siguiente lleva el estado completo.
+            self.dropped_reports += 1
+            self.report_pending = True   # reintentar en unos ms (no perder un boton soltado)
+            return
         except OSError as err:
             self.log("Error enviando a la TV:", err)
             self.close_session()
             self.schedule_reconnect(tries=3, delay=2)
             return
+        self.report_pending = False
         now = time.time()
         self.sent_times.append(now)
         if event_time:
@@ -745,7 +822,7 @@ class Bridge:
                 changed = True
                 if e.type == ec.EV_KEY:
                     name = code_name(e.code)
-                    if name not in self.cfg["mapping"] and name not in self.unknown_keys:
+                    if name not in self.mapping() and name not in self.unknown_keys:
                         self.unknown_keys.add(name)
                         self.log(f"Boton sin mapear recibido: {name} (codigo {e.code})")
                 if e.type == ec.EV_KEY and e.code == ec.BTN_MODE and e.value == 1:
@@ -759,21 +836,31 @@ class Bridge:
 
     # ---------------------------------------------------------------- telefono (ADB)
     def pad_name(self):
+        if self.source() == "app":
+            a = self.app
+            if a.get("last") and time.time() - a["last"] < 2:
+                return f"{a.get('pad') or 'Mando'} vía app ({a.get('model') or a.get('device')}, WiFi)"
+            return None
         if self.source() == "phone":
             ph = self.phone_status
-            return f"Pro Controller vía {ph.get('model', 'teléfono')}" if ph["state"] == "ok" else None
+            if ph["state"] != "ok":
+                return None
+            via = "WiFi" if ph.get("transport") == "wifi" else "USB"
+            return f"{ph.get('device', 'Mando')} vía {ph.get('model', 'teléfono')} ({via})"
         return self.pad.name if self.pad else None
 
-    def adb(self, *args, timeout=10):
-        return run(["adb", *args], timeout=timeout, env=ADB_ENV)
+    def adb(self, *args, timeout=10, serial=None):
+        serial = serial or self.phone_serial
+        return run(["adb", *(["-s", serial] if serial else []), *args],
+                   timeout=timeout, env=ADB_ENV)
 
     def set_phone(self, state, **extra):
         if self.phone_status.get("state") != state:
             msgs = {"no_adb": "ADB no esta instalado.",
-                    "no_device": "Esperando un telefono por USB (con Depuracion USB activada).",
+                    "no_device": "Esperando al telefono (USB, o WiFi si esta activado).",
                     "unauthorized": "Acepta 'Permitir depuracion USB' en el telefono.",
-                    "no_controller": "Telefono listo; empareja el Pro Controller con el telefono.",
-                    "ok": "Leyendo el Pro Controller desde el telefono."}
+                    "no_controller": "Telefono listo; conecta o empareja un mando al telefono.",
+                    "ok": "Leyendo el mando desde el telefono."}
             if state in msgs:
                 self.log("Telefono:", msgs[state])
         self.phone_status = {"state": state, **extra}
@@ -797,8 +884,81 @@ class Bridge:
         self.log("Telefono: no se pudo copiar el programa auxiliar; uso getevent.")
         return False
 
+    def adb_devices(self):
+        out = run(["adb", "devices"], timeout=10, env=ADB_ENV)
+        return [ln.split("\t") for ln in (out.stdout if out else "").splitlines()[1:]
+                if "\t" in ln]
+
+    def pick_phone(self):
+        """Elige el telefono: por USB si esta enchufado; si no, por WiFi. -> (serial, estado, via)"""
+        rows = self.adb_devices()
+        usb = [r for r in rows if ":" not in r[0]]
+        ip = self.cfg.get("phone_wifi_ip")
+        wifi_serial = f"{ip}:5555" if ip else None
+        if usb:
+            return usb[0][0], usb[0][1], "usb"
+        wifi = [r for r in rows if r[0] == wifi_serial]
+        if not wifi and wifi_serial:
+            run(["adb", "connect", wifi_serial], timeout=6, env=ADB_ENV)
+            wifi = [r for r in self.adb_devices() if r[0] == wifi_serial]
+        if wifi:
+            return wifi[0][0], wifi[0][1], "wifi"
+        return None, None, None
+
+    def enable_phone_wifi(self):
+        """Con el telefono por USB: activa ADB por WiFi (puerto 5555) y guarda su IP."""
+        usb = [r for r in self.adb_devices() if ":" not in r[0] and r[1] == "device"]
+        if not usb:
+            raise RuntimeError("Conecta el teléfono por USB (con la Depuración USB activada) "
+                               "para activar el WiFi.")
+        serial = usb[0][0]
+        out = self.adb("shell", "ip", "-4", "addr", "show", "wlan0", serial=serial)
+        m = re.search(r"inet (\d+\.\d+\.\d+\.\d+)", out.stdout if out else "")
+        if not m:
+            raise RuntimeError("El teléfono no está conectado a ninguna red WiFi.")
+        ip = m.group(1)
+        self.adb("tcpip", "5555", serial=serial)
+        self.cfg["phone_wifi_ip"] = ip
+        self.save_config()
+        self.log(f"Telefono: ADB por WiFi activado en {ip}. Ya puedes desenchufar el cable.")
+        self.restart_phone_stream()
+
+    def restart_phone_stream(self):
+        proc = self.phone_proc
+        if proc and proc.poll() is None:
+            proc.terminate()
+
+    @staticmethod
+    def axis_plan(abs_info):
+        """Como llevar los ejes de un mando a los del report: {codigo: (canonico, tipo, min, max)}.
+
+        Sticks -> ABS_X/Y (izq.) y ABS_RX/RY (der.); gatillos -> ABS_BRAKE (LT) / ABS_GAS (RT).
+        Mandos Android tipicos (Kishi) usan Z/RZ para el stick derecho y BRAKE/GAS para gatillos;
+        otros (xpad) usan RX/RY para el stick y Z/RZ para los gatillos.
+        """
+        plan = {}
+
+        def add(src, canon, kind):
+            if src in abs_info:
+                plan[src] = (canon, kind) + tuple(abs_info[src])
+
+        add(ec.ABS_X, ec.ABS_X, "stick")
+        add(ec.ABS_Y, ec.ABS_Y, "stick")
+        if ec.ABS_RX in abs_info and ec.ABS_RY in abs_info:
+            add(ec.ABS_RX, ec.ABS_RX, "stick")
+            add(ec.ABS_RY, ec.ABS_RY, "stick")
+            lt, rt = ((ec.ABS_Z, ec.ABS_RZ) if ec.ABS_Z in abs_info
+                      else (ec.ABS_BRAKE, ec.ABS_GAS))
+        else:
+            add(ec.ABS_Z, ec.ABS_RX, "stick")
+            add(ec.ABS_RZ, ec.ABS_RY, "stick")
+            lt, rt = ec.ABS_BRAKE, ec.ABS_GAS
+        add(lt, ec.ABS_BRAKE, "trigger")
+        add(rt, ec.ABS_GAS, "trigger")
+        return plan
+
     def phone_loop(self):
-        """Lee el Pro Controller emparejado al telefono via 'adb shell getevent'."""
+        """Lee el mando conectado al telefono (USB o WiFi) via ADB."""
         while self.running:
             if self.source() != "phone":
                 if self.phone_status["state"] != "off":
@@ -809,47 +969,60 @@ class Bridge:
                 self.set_phone("no_adb")
                 time.sleep(5)
                 continue
-            out = self.adb("devices")
-            rows = [ln.split("\t") for ln in (out.stdout if out else "").splitlines()[1:]
-                    if "\t" in ln]
-            if not rows:
+            serial, state, via = self.pick_phone()
+            if not serial:
                 self.set_phone("no_device")
                 time.sleep(2)
                 continue
-            if rows[0][1] != "device":
-                self.set_phone("unauthorized" if rows[0][1] == "unauthorized" else "no_device")
+            if state != "device":
+                self.set_phone("unauthorized" if state == "unauthorized" else "no_device")
                 time.sleep(2)
                 continue
+            self.phone_serial = serial
             mo = self.adb("shell", "getprop", "ro.product.model")
             model = (mo.stdout.strip() if mo else "") or "teléfono"
             info = self.adb("shell", "getevent", "-p")
-            devs = [d for d in parse_getevent_devices(info.stdout if info else "")
-                    if "Pro Controller" in d["name"] and "IMU" not in d["name"]]
-            if not devs:
-                self.set_phone("no_controller", model=model)
+            devs = parse_getevent_devices(info.stdout if info else "")
+            pads = [d for d in devs if d["keys"] & {0x130, 0x131} and "IMU" not in d["name"]]
+            names = [d["name"] for d in pads]
+            if not pads:
+                self.set_phone("no_controller", model=model, transport=via, controllers=[])
                 time.sleep(2)
                 continue
-            dev = devs[0]
+            wanted = self.cfg.get("phone_controller")
+            dev = next((d for d in pads if d["name"] == wanted), pads[0])
+            # Botones de sistema del mismo mando (p.ej. Captura del Kishi = Encendido+Volumen):
+            # tambien se reservan para que no apaguen la pantalla ni hagan capturas.
+            extra = [d for d in devs if d["name"] == dev["name"] + " Consumer Control"]
+            paths = [dev["path"]] + [d["path"] for d in extra]
+            plan = self.axis_plan(dev["abs"])
             if self.ensure_phone_helper():
                 # padgrab agarra el mando en exclusiva: Android deja de recibir sus botones
-                cmd = ["adb", "shell", PHONE_HELPER, dev["path"]]
+                cmd = ["adb", "-s", serial, "shell", PHONE_HELPER, *paths]
             else:
                 # Plan B: getevent (el telefono tambien reaccionara a los botones).
                 # -tt fuerza una terminal: asi getevent entrega cada linea al instante
-                cmd = ["adb", "shell", "-tt", "getevent", "-t", dev["path"]]
+                cmd = ["adb", "-s", serial, "shell", "-tt", "getevent", "-t", dev["path"]]
             proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                                     stderr=subprocess.STDOUT, text=True, env=ADB_ENV)
-            self.set_phone("ok", model=model, device=dev["name"], grabbed=False)
-            batch = []
+            self.phone_proc = proc
+            self.set_phone("ok", model=model, device=dev["name"], grabbed=False, transport=via,
+                           controllers=names, profile=profile_for(dev["name"]),
+                           ip=serial.split(":")[0] if via == "wifi" else None)
+            self.log(f"Telefono: usando '{dev['name']}' por {via.upper()}.")
+            batch, grabs = [], []
             for line in proc.stdout:
-                if self.source() != "phone" or not self.running:
+                if (self.source() != "phone" or not self.running
+                        or self.cfg.get("phone_controller") != wanted):
                     break
                 if line.startswith("GRAB "):
-                    ok = line.startswith("GRAB ok")
+                    grabs.append(line.startswith("GRAB ok"))
+                    ok = all(grabs)
                     self.phone_status["grabbed"] = ok
-                    self.log("Telefono: control reservado en exclusiva (el telefono ya no "
-                             "reacciona a sus botones)." if ok else
-                             "Telefono: no se pudo reservar el control: " + line.strip())
+                    if len(grabs) == len(paths):
+                        self.log("Telefono: mando reservado en exclusiva (el telefono ya no "
+                                 "reacciona a sus botones)." if ok else
+                                 "Telefono: no se pudo reservar el mando del todo.")
                     continue
                 m = GETEVENT_LINE.search(line)
                 if not m:
@@ -857,8 +1030,16 @@ class Bridge:
                 t, c, v = int(m.group(2), 16), int(m.group(3), 16), int(m.group(4), 16)
                 if v >= 1 << 31:
                     v -= 1 << 32
-                if t == ec.EV_ABS and c in STICK_CODES and c in dev["abs"]:
-                    v = scale_axis(v, *dev["abs"][c])
+                if t == ec.EV_ABS:
+                    if c in plan:
+                        canon, kind, lo, hi = plan[c]
+                        if kind == "stick":
+                            v = scale_axis(v, lo, hi)
+                        else:
+                            v = int(max(0, min(1023, (v - lo) * 1023 / max(1, hi - lo))))
+                        c = canon
+                    elif c not in (ec.ABS_HAT0X, ec.ABS_HAT0Y):
+                        continue
                 batch.append(PhoneEvent(t, c, v, float(m.group(1)), time.time()))
                 if t == ec.EV_SYN and c == ec.SYN_REPORT:
                     self.phone_q.put(batch)
@@ -869,12 +1050,176 @@ class Bridge:
                 proc.wait(timeout=2)
             except subprocess.TimeoutExpired:
                 proc.kill()
+            self.phone_q.put("reset")   # el bucle principal suelta todos los botones
+            self.wake()
             if self.source() == "phone" and self.running:
-                self.log("Telefono: se perdio la conexion con el control o el telefono.")
-                self.phone_q.put("reset")   # el bucle principal suelta todos los botones
-                self.wake()
-                self.phone_status = {"state": "lost"}
+                if self.cfg.get("phone_controller") == wanted:
+                    self.log("Telefono: se perdio la conexion con el mando o el telefono.")
+                    self.phone_status = {"state": "lost"}
                 time.sleep(1)
+
+    def phone_ping_loop(self):
+        """Por WiFi: ping al telefono (5 por segundo). Mide la red y evita que el WiFi del
+        telefono entre en ahorro de energia, que provoca picos de latencia."""
+        while self.running:
+            ph = self.phone_status
+            ip = ph.get("ip") if ph.get("state") == "ok" and ph.get("transport") == "wifi" else None
+            if not ip or self.source() != "phone":
+                time.sleep(1)
+                continue
+            try:
+                proc = subprocess.Popen(["stdbuf", "-oL", "ping", "-n", "-i", "0.2", ip],
+                                        stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                        stderr=subprocess.DEVNULL, text=True)
+            except OSError:
+                time.sleep(10)
+                continue
+            for line in proc.stdout:
+                m = re.search(r"time=([\d.]+) ms", line)
+                if m:
+                    self.wifi_rtt.append(float(m.group(1)))
+                    self.wifi_last_sample = time.time()
+                cur = self.phone_status
+                if cur.get("ip") != ip or cur.get("state") != "ok" or not self.running:
+                    break
+            proc.terminate()
+            try:
+                proc.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+
+    # ---------------------------------------------------------------- app del telefono (UDP)
+    def open_app_socket(self):
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        s.bind(("0.0.0.0", APP_PORT))
+        s.setblocking(False)
+        if not self.cfg.get("app_pair_code"):
+            self.cfg["app_pair_code"] = f"{secrets.randbelow(10**6):06d}"
+            self.pending_save = True
+        return s
+
+    def app_send(self, payload, addr=None):
+        addr = addr or self.app.get("addr")
+        if addr:
+            try:
+                self.app_sock.sendto(payload, addr)
+            except OSError:
+                pass
+
+    def app_reply_json(self, kind, obj, addr):
+        self.app_send(APP_MAGIC + kind + json.dumps(obj, separators=(",", ":")).encode(), addr)
+
+    def handle_app_packet(self):
+        try:
+            data, addr = self.app_sock.recvfrom(2048)
+        except (BlockingIOError, OSError):
+            return
+        if len(data) < 4 or data[:3] != APP_MAGIC:
+            return
+        kind, now = data[3:4], time.time()
+        if kind == b"D":   # descubrimiento: la app busca la laptop en la red
+            self.app_reply_json(b"H", {"name": socket.gethostname(), "v": 1}, addr)
+            return
+        if kind == b"P":   # emparejar con el codigo de 6 digitos
+            self.app_pair_attempts = [t for t in self.app_pair_attempts if now - t < 60]
+            if len(self.app_pair_attempts) >= 8:
+                self.app_reply_json(b"A", {"ok": False, "error": "Demasiados intentos; "
+                                           "espera un minuto."}, addr)
+                return
+            self.app_pair_attempts.append(now)
+            try:
+                req = json.loads(data[4:])
+            except ValueError:
+                return
+            if str(req.get("code", "")).strip() != self.cfg.get("app_pair_code"):
+                self.app_reply_json(b"A", {"ok": False, "error": "Código incorrecto."}, addr)
+                return
+            token = secrets.token_hex(8)
+            self.cfg.setdefault("app_tokens", []).append(
+                {"token": token, "device": str(req.get("device", "teléfono"))[:60],
+                 "added": time.strftime("%Y-%m-%d")})
+            self.save_config()
+            self.log(f"App emparejada: {req.get('device', 'teléfono')} ({addr[0]}).")
+            self.app_reply_json(b"A", {"ok": True, "token": token,
+                                       "name": socket.gethostname()}, addr)
+            return
+        tok = data[4:12].hex()
+        entry = next((t for t in self.cfg.get("app_tokens", []) if t["token"] == tok), None)
+        if not entry:
+            self.app_send(APP_MAGIC + b"E", addr)    # no emparejada (o se revoco)
+            return
+        if kind == b"Q":   # ping de la app: responder al instante con lo mismo
+            self.app_send(APP_MAGIC + b"R" + data[12:], addr)
+            return
+        self.app.update(addr=addr, last=now, device=entry["device"])
+        if kind == b"I" and len(data) >= APP_INPUT.size:
+            self.apply_app_input(APP_INPUT.unpack_from(data), now)
+        elif kind == b"J":
+            try:
+                req = json.loads(data[12:])
+            except ValueError:
+                return
+            self.app_reply_json(b"K", self.handle_app_json(req), addr)
+
+    def handle_app_json(self, req):
+        cmd = req.get("cmd")
+        if "android" in req:   # retraso medido dentro del telefono (kernel -> app)
+            self.app.update(android=req["android"], android_p95=req.get("android_p95"))
+        if "rtt" in req:   # la app nos cuenta su ping medido
+            self.app.update(rtt=req.get("rtt"), rtt_p95=req.get("rtt_p95"), rtt_time=time.time())
+        if req.get("model"):
+            self.app["model"] = str(req["model"])[:60]
+        if req.get("pad"):
+            self.app["pad"] = str(req["pad"])[:60]
+        if cmd == "set_mapping":
+            self.cfg["mapping_xbox"] = {str(k): str(v) for k, v in req["mapping"].items()}
+            self.save_config()
+            self.send_report()
+        elif cmd == "use_app":
+            self.cfg["source"] = "app"
+            self.save_config()
+            self.log("Fuente del control: app del telefono (pedido desde la app).")
+            self.restart_phone_stream()
+            self.state = PadState()
+            self.send_report()
+        elif cmd == "test_rumble":
+            self.rumble(80, 80, 600)
+        elif cmd == "set_rumble":
+            self.cfg["rumble"] = bool(req.get("on", True))
+            self.save_config()
+        lat = self.latency()
+        host = self.cfg.get("host")
+        return {
+            "tv": "off" if not self.active else "connected" if self.ctrl else "waiting",
+            "tv_name": host["name"] if host else None,
+            "source": self.source(),
+            "mapping": self.cfg["mapping_xbox"],
+            "rumble": self.cfg.get("rumble", True),
+            "latency": {k: round(v, 1) for k, v in lat.items() if isinstance(v, (int, float))},
+        }
+
+    def apply_app_input(self, f, arrival):
+        _magic, _tok, _seq, t_event, flags, buttons, lx, ly, rx, ry, lt, rt, hx, hy = f
+        if self.source() != "app":
+            return
+        names = {n for i, n in enumerate(APP_BUTTONS) if buttons >> i & 1}
+        if ("BTN_MODE" in names and "BTN_MODE" not in self.state.pressed
+                and self.active and not self.ctrl and not self.connecting):
+            self.log("HOME pulsado: intentando reconectar con la TV...")
+            self.schedule_reconnect(tries=2)
+        st = self.state
+        st.pressed = names
+        st.axes.update({ec.ABS_X: lx, ec.ABS_Y: ly, ec.ABS_RX: rx, ec.ABS_RY: ry})
+        st.triggers.update({ec.ABS_BRAKE: min(lt, 1023), ec.ABS_GAS: min(rt, 1023)})
+        st.hat_x, st.hat_y = max(-1, min(1, hx)), max(-1, min(1, hy))
+        self.pad_last_event = arrival
+        report = self.make_report()
+        if flags & 1:   # paquete provocado por un cambio real del mando
+            self.pad_syn_times.append(t_event / 1000)
+        if report != self.app_last_report or flags & 1:
+            self.app_last_report = report
+            self.send_report(arrival)
 
     # ---------------------------------------------------------------- latencia
     def ping_loop(self):
@@ -927,9 +1272,33 @@ class Bridge:
             lat["bt_rtt_min"] = min(self.bt_rtt)
         now = time.time()
         lat["send_rate"] = sum(1 for t in self.sent_times if now - t < 1)
-        if self.source() == "phone":
-            # Bluetooth control->telefono + ADB por USB: no se puede medir, se estima
-            lat["phone_est"] = 5.0
+        if self.source() == "app":
+            a = self.app
+            # Kishi -> telefono por USB (~1 ms) + Android hasta la app (medido por la app)
+            est = 1.0 + float(a.get("android") or 0)
+            if a.get("android") is not None:
+                lat["android"] = float(a["android"])
+                lat["android_p95"] = float(a.get("android_p95") or a["android"])
+            if a.get("rtt") is not None and now - a.get("rtt_time", 0) < 5:
+                lat["wifi_rtt"] = float(a["rtt"])
+                lat["wifi_rtt_p95"] = float(a.get("rtt_p95") or a["rtt"])
+                est += lat["wifi_rtt"] / 2
+            else:
+                est += 3.0
+            lat["phone_est"] = est
+        elif self.source() == "phone":
+            ph = self.phone_status
+            # Mando -> telefono: Bluetooth (~3 ms, Pro Controller) o USB (~1 ms, Kishi)
+            est = 3.0 if ph.get("profile", "pro") == "pro" else 1.0
+            if (ph.get("transport") == "wifi" and self.wifi_rtt
+                    and time.time() - self.wifi_last_sample < 5):
+                vals = sorted(self.wifi_rtt)
+                lat["wifi_rtt"] = statistics.median(vals)
+                lat["wifi_rtt_p95"] = vals[max(0, int(len(vals) * 0.95) - 1)]
+                est += lat["wifi_rtt"] / 2
+            else:
+                est += 1.5   # ADB por cable USB
+            lat["phone_est"] = est
         if "pad_interval" in lat and "bridge_avg" in lat and "bt_rtt" in lat:
             lat["total"] = (lat["pad_interval"] / 2 + lat["bridge_avg"] + lat["bt_rtt"] / 2
                             + lat.get("phone_est", 0))
@@ -954,12 +1323,20 @@ class Bridge:
             "host": host,
             "pad": self.pad_name(),
             "source": self.source(),
+            "profile": self.profile(),
             "phone": self.phone_status,
+            "app": {"connected": bool(self.app.get("last") and time.time() - self.app["last"] < 2),
+                    "device": self.app.get("model") or self.app.get("device"),
+                    "ip": self.app["addr"][0] if self.app.get("addr") else None,
+                    "paired": [t["device"] for t in self.cfg.get("app_tokens", [])],
+                    "code": self.cfg.get("app_pair_code")},
             "pressed": sorted(self.state.pressed),
             "pairing_left": max(0, int(self.pairing_until - time.time())) if self.pairing_until else 0,
-            "config": {k: self.cfg.get(k) for k in ("mapping", "auto_start", "rumble",
-                                                     "rumble_strength", "source")},
+            "config": {k: self.cfg.get(k) for k in ("mapping", "mapping_xbox", "auto_start",
+                                                     "rumble", "rumble_strength", "source",
+                                                     "phone_wifi_ip", "phone_controller")},
             "bits": self.bits(),
+            "wifi_warning": wifi_warning(),
             "latency": self.latency(),
             "last_rumble": self.last_rumble,
             "log": list(self.logs)[-60:],
@@ -1001,17 +1378,32 @@ class Bridge:
             elif cmd == "forget":
                 self.forget()
             elif cmd == "set_mapping":
-                self.cfg["mapping"] = {str(k): str(v) for k, v in req["mapping"].items()}
+                key = "mapping_xbox" if req.get("profile", self.profile()) == "xbox" else "mapping"
+                self.cfg[key] = {str(k): str(v) for k, v in req["mapping"].items()}
                 self.save_config()
                 self.send_report()
             elif cmd == "set_option":
-                if req["key"] in ("auto_start", "rumble", "rumble_strength", "source"):
+                if req["key"] in ("auto_start", "rumble", "rumble_strength", "source", "bt_qos",
+                                  "phone_wifi_ip", "phone_controller"):
                     self.cfg[req["key"]] = req["value"]
                     self.save_config()
+                    if req["key"] in ("phone_wifi_ip", "phone_controller", "source"):
+                        self.restart_phone_stream()   # suelta el mando del telefono si lo tenia
                     if req["key"] == "source":
                         self.log("Fuente del control:", req["value"])
                         self.state = PadState()   # soltar todo al cambiar de fuente
                         self.send_report()
+            elif cmd == "phone_enable_wifi":
+                self.enable_phone_wifi()
+            elif cmd == "app_new_code":
+                self.cfg["app_pair_code"] = f"{secrets.randbelow(10**6):06d}"
+                self.save_config()
+            elif cmd == "app_forget_all":
+                self.cfg["app_tokens"] = []
+                self.save_config()
+                self.log("Se olvidaron todos los telefonos emparejados con la app.")
+            elif cmd == "phone_rescan":
+                self.restart_phone_stream()
             elif cmd == "test_input":
                 t = {k: req[k] for k in ("bit", "hat", "trigger", "back") if k in req}
                 t["until"] = time.time() + float(req.get("seconds", 0.6))
@@ -1046,6 +1438,7 @@ class Bridge:
             self.save_config()
         threading.Thread(target=self.ping_loop, daemon=True).start()
         threading.Thread(target=self.phone_loop, daemon=True).start()
+        threading.Thread(target=self.phone_ping_loop, daemon=True).start()
         if self.cfg.get("auto_start"):
             try:
                 self.activate()
@@ -1069,12 +1462,15 @@ class Bridge:
                 self.log(f"Conectando con {self.cfg['host']['name']}...")
                 self.connect_thread(self.cfg["host"]["addr"])
 
-            watch = [self.ipc, self.wake_r]
+            watch = [self.ipc, self.wake_r, self.app_sock]
             for s in (self.ctrl_srv, self.ctrl, self.intr,
                       self.pad if self.source() == "usb" else None):
                 if s:
                     watch.append(s)
-            ready, _, _ = select.select(watch, [], [], 0.1 if self.test else 0.5)
+            ready, _, _ = select.select(watch, [], [], 0.005 if self.report_pending
+                                        else 0.1 if self.test else 0.5)
+            if self.report_pending:
+                self.send_report()
 
             for src in ready:
                 if src is self.ipc:
@@ -1119,6 +1515,16 @@ class Bridge:
                         self.handle_output(data[1:])
                 elif src is self.pad and self.pad:
                     self.read_pad()
+                elif src is self.app_sock:
+                    for _ in range(64):   # vaciar todo lo que haya llegado
+                        self.handle_app_packet()
+
+            if (self.source() == "app" and self.app_last_report is not None
+                    and time.time() - self.app.get("last", 0) > 0.5):
+                # La app dejo de enviar (WiFi caido, pantalla apagada...): soltar todo
+                self.app_last_report = None
+                self.state = PadState()
+                self.send_report()
 
             while not self.phone_q.empty():
                 batch = self.phone_q.get()

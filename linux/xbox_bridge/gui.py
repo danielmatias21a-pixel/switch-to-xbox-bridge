@@ -13,7 +13,7 @@ gi.require_version("Gdk", "3.0")
 from gi.repository import Gdk, GLib, Gtk  # noqa: E402
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from common import (PRESET_BY_LABEL, PRESET_POSITIONAL, PRO_BUTTONS,  # noqa: E402
+from common import (PRESET_BY_LABEL, PRESET_POSITIONAL, PROFILES,  # noqa: E402
                     SOCKET_PATH, XBOX_TARGETS)
 
 CSS = b"""
@@ -111,6 +111,13 @@ class App(Gtk.Window):
         self.status_lbl = Gtk.Label(xalign=0, wrap=True)
         set_class(self.status_lbl, "status-big")
         box.pack_start(self.status_lbl, False, False, 0)
+        self.wifi_warn = Gtk.Label(xalign=0, wrap=True)
+        self.wifi_warn.set_markup("<b>⚠ El WiFi de la laptop está apagado o desconectado.</b> En esta "
+                                  "laptop el WiFi y el Bluetooth comparten antena: sin WiFi la TV deja "
+                                  "de recibir el mando. Conéctalo a tu red (aunque uses cable) y, si "
+                                  "aun así falla, reinicia la laptop.")
+        self.wifi_warn.set_no_show_all(True)
+        box.pack_start(self.wifi_warn, False, False, 0)
         self.host_lbl = Gtk.Label(xalign=0, wrap=True)
         box.pack_start(self.host_lbl, False, False, 0)
         self.pad_lbl = Gtk.Label(xalign=0, wrap=True)
@@ -119,15 +126,64 @@ class App(Gtk.Window):
         srow = Gtk.Box(spacing=12)
         srow.pack_start(Gtk.Label(label="Fuente del control", xalign=0), False, False, 0)
         self.source_combo = Gtk.ComboBoxText()
-        self.source_combo.append("usb", "Cable USB (menor latencia, con vibración)")
-        self.source_combo.append("phone", "Teléfono por USB (control inalámbrico)")
+        self.source_combo.append("usb", "Pro Controller por cable USB (con vibración)")
+        self.source_combo.append("app", "App del teléfono por WiFi (Kishi, con vibración)")
+        self.source_combo.append("phone", "Mando en el teléfono por ADB (USB o WiFi)")
         self.source_combo.connect("changed", lambda w: self.set_option("source", w.get_active_id()))
         wheel_scrolls_page(self.source_combo)
         srow.pack_end(self.source_combo, False, False, 0)
         box.pack_start(srow, False, False, 0)
+
+        # Panel del telefono (solo visible con la fuente "telefono")
+        self.phone_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        crow = Gtk.Box(spacing=8)
+        crow.pack_start(Gtk.Label(label="Mando en el teléfono", xalign=0), False, False, 0)
+        self.phone_ctrl_combo = Gtk.ComboBoxText()
+        self.phone_ctrl_combo.connect("changed", self.on_phone_ctrl_changed)
+        wheel_scrolls_page(self.phone_ctrl_combo)
+        rescan = Gtk.Button(label="🔄")
+        rescan.set_tooltip_text("Buscar mandos de nuevo en el teléfono")
+        rescan.connect("clicked", lambda *_: self.run_cmd("phone_rescan"))
+        crow.pack_end(rescan, False, False, 0)
+        crow.pack_end(self.phone_ctrl_combo, False, False, 0)
+        self.phone_box.pack_start(crow, False, False, 0)
+
+        wrow = Gtk.Box(spacing=8)
+        wrow.pack_start(Gtk.Label(label="WiFi del teléfono (IP)", xalign=0), False, False, 0)
+        self.wifi_entry = Gtk.Entry(placeholder_text="p. ej. 192.168.0.4", width_chars=15)
+        self.wifi_entry.connect("activate", lambda w: self.set_option(
+            "phone_wifi_ip", w.get_text().strip() or None))
+        self.wifi_btn = Gtk.Button(label="📶 Activar WiFi")
+        self.wifi_btn.set_tooltip_text("Con el teléfono conectado por USB: activa ADB por WiFi "
+                                       "y guarda su IP. Después ya puedes desenchufarlo.")
+        self.wifi_btn.connect("clicked", lambda *_: self.run_cmd("phone_enable_wifi"))
+        wrow.pack_end(self.wifi_btn, False, False, 0)
+        wrow.pack_end(self.wifi_entry, False, False, 0)
+        self.phone_box.pack_start(wrow, False, False, 0)
+
         self.phone_lbl = Gtk.Label(xalign=0, wrap=True)
         set_class(self.phone_lbl, "dim")
-        box.pack_start(self.phone_lbl, False, False, 0)
+        self.phone_box.pack_start(self.phone_lbl, False, False, 0)
+        box.pack_start(self.phone_box, False, False, 0)
+
+        # Panel de la app del telefono (fuente "app")
+        self.app_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        arow = Gtk.Box(spacing=8)
+        arow.pack_start(Gtk.Label(label="Código para emparejar la app", xalign=0), False, False, 0)
+        self.app_code_lbl = Gtk.Label()
+        arow.pack_start(self.app_code_lbl, False, False, 0)
+        newc = Gtk.Button(label="Nuevo código")
+        newc.connect("clicked", lambda *_: self.run_cmd("app_new_code"))
+        forget = Gtk.Button(label="Olvidar teléfonos")
+        forget.set_tooltip_text("Los teléfonos emparejados tendrán que volver a usar el código")
+        forget.connect("clicked", lambda *_: self.run_cmd("app_forget_all"))
+        arow.pack_end(forget, False, False, 0)
+        arow.pack_end(newc, False, False, 0)
+        self.app_box.pack_start(arow, False, False, 0)
+        self.app_lbl = Gtk.Label(xalign=0, wrap=True)
+        set_class(self.app_lbl, "dim")
+        self.app_box.pack_start(self.app_lbl, False, False, 0)
+        box.pack_start(self.app_box, False, False, 0)
 
         row = Gtk.Box(spacing=12)
         row.pack_start(Gtk.Label(label="Modo mando", xalign=0), False, False, 0)
@@ -185,6 +241,11 @@ class App(Gtk.Window):
         box.pack_end(tip, False, False, 0)
         return box
 
+    def on_phone_ctrl_changed(self, combo):
+        if not self.updating:
+            cid = combo.get_active_id()
+            self.set_option("phone_controller", None if cid in (None, "__auto__") else cid)
+
     def on_active_toggled(self, sw, _param):
         if self.updating:
             return
@@ -203,13 +264,15 @@ class App(Gtk.Window):
     # ------------------------------------------------------------ pestaña Botones
     def build_mapping(self):
         outer = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10, margin=12)
+        self.map_title = Gtk.Label(xalign=0)
+        outer.pack_start(self.map_title, False, False, 0)
         hint = Gtk.Label(xalign=0, wrap=True,
-                         label="Pulsa un botón del Pro Controller: su fila se ilumina en verde. "
+                         label="Pulsa un botón del mando: su fila se ilumina en verde. "
                                "Elige a la derecha qué botón de Xbox recibirá la TV. "
                                "Los cambios se aplican al momento.")
         outer.pack_start(hint, False, False, 0)
 
-        presets = Gtk.Box(spacing=8)
+        self.presets_pro = presets = Gtk.Box(spacing=8)
         b1 = Gtk.Button(label="Posicional (recomendado)")
         b1.set_tooltip_text("El botón de abajo del Switch (B) actúa como la A de Xbox, etc.")
         b1.connect("clicked", lambda *_: self.apply_mapping(PRESET_POSITIONAL))
@@ -219,16 +282,44 @@ class App(Gtk.Window):
         presets.pack_start(b1, True, True, 0)
         presets.pack_start(b2, True, True, 0)
         outer.pack_start(presets, False, False, 0)
+        self.presets_xbox = Gtk.Box(spacing=8)
+        b3 = Gtk.Button(label="Restablecer (cada botón a su igual de Xbox)")
+        b3.connect("clicked", lambda *_: self.apply_mapping(PROFILES["xbox"]["preset"]))
+        self.presets_xbox.pack_start(b3, True, True, 0)
+        outer.pack_start(self.presets_xbox, False, False, 0)
 
-        grid = Gtk.Grid(column_spacing=16, row_spacing=6)
+        self.map_grid = Gtk.Grid(column_spacing=16, row_spacing=6)
+        self.map_labels, self.map_combos = {}, {}
+        self.map_profile = None
+        self.build_mapping_rows("pro")
+        self.map_foot = Gtk.Label(xalign=0, wrap=True)
+        set_class(self.map_foot, "dim")
+
+        scroll = Gtk.ScrolledWindow(vexpand=True)
+        inner = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        inner.pack_start(self.map_grid, False, False, 0)
+        foot = self.map_foot
+        inner.pack_start(foot, False, False, 0)
+        scroll.add(inner)
+        outer.pack_start(scroll, True, True, 0)
+        return outer
+
+    def build_mapping_rows(self, profile):
+        """(Re)construye las filas de la pestaña Botones para un perfil de mando."""
+        if profile == self.map_profile:
+            return
+        self.map_profile = profile
+        for child in self.map_grid.get_children():
+            self.map_grid.remove(child)
         hdr1 = Gtk.Label(xalign=0)
-        hdr1.set_markup("<b>Pro Controller</b>")
+        hdr1.set_markup(f"<b>{GLib.markup_escape_text(PROFILES[profile]['name'])}</b>")
         hdr2 = Gtk.Label(xalign=0)
         hdr2.set_markup("<b>Mando Xbox (TV)</b>")
-        grid.attach(hdr1, 0, 0, 1, 1)
-        grid.attach(hdr2, 1, 0, 1, 1)
+        self.map_grid.attach(hdr1, 0, 0, 1, 1)
+        self.map_grid.attach(hdr2, 1, 0, 1, 1)
         self.map_labels, self.map_combos = {}, {}
-        for i, (code, label) in enumerate(PRO_BUTTONS, start=1):
+        was_updating, self.updating = self.updating, True
+        for i, (code, label) in enumerate(PROFILES[profile]["buttons"], start=1):
             lbl = Gtk.Label(label=label, xalign=0)
             set_class(lbl, "btn-label")
             combo = Gtk.ComboBoxText()
@@ -236,34 +327,25 @@ class App(Gtk.Window):
                 combo.append(tid, tlabel)
             combo.connect("changed", self.on_map_changed)
             wheel_scrolls_page(combo)
-            grid.attach(lbl, 0, i, 1, 1)
-            grid.attach(combo, 1, i, 1, 1)
+            self.map_grid.attach(lbl, 0, i, 1, 1)
+            self.map_grid.attach(combo, 1, i, 1, 1)
             self.map_labels[code], self.map_combos[code] = lbl, combo
-        foot = Gtk.Label(xalign=0, wrap=True,
-                         label="Los sticks y la cruceta se envían tal cual.")
-        set_class(foot, "dim")
-
-        scroll = Gtk.ScrolledWindow(vexpand=True)
-        inner = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
-        inner.pack_start(grid, False, False, 0)
-        inner.pack_start(foot, False, False, 0)
-        scroll.add(inner)
-        outer.pack_start(scroll, True, True, 0)
-        return outer
+        self.map_grid.show_all()
+        self.updating = was_updating
 
     def current_mapping(self):
         return {code: (c.get_active_id() or "NONE") for code, c in self.map_combos.items()}
 
     def on_map_changed(self, *_):
         if not self.updating:
-            self.run_cmd("set_mapping", mapping=self.current_mapping())
+            self.run_cmd("set_mapping", mapping=self.current_mapping(), profile=self.map_profile)
 
     def apply_mapping(self, mapping):
         self.updating = True
         for code, combo in self.map_combos.items():
             combo.set_active_id(mapping.get(code, "NONE"))
         self.updating = False
-        self.run_cmd("set_mapping", mapping=dict(mapping))
+        self.run_cmd("set_mapping", mapping=dict(mapping), profile=self.map_profile)
 
     # ------------------------------------------------------------ pestaña Latencia
     def build_latency(self):
@@ -278,8 +360,10 @@ class App(Gtk.Window):
         grid = Gtk.Grid(column_spacing=20, row_spacing=10)
         self.lat_rows = {}
         rows = [
-            ("pad", "Pro Controller (USB)",
-             "Cada cuánto envía el control su estado. De media se espera la mitad."),
+            ("pad", "Mando",
+             "Cada cuánto envía el mando su estado. De media se espera la mitad."),
+            ("wifi", "WiFi teléfono → laptop",
+             "Solo con el mando en el teléfono por WiFi: mitad del ping (mediana) y picos."),
             ("bridge", "Puente (esta laptop)",
              "Desde que Linux recibe el botón hasta que sale por Bluetooth. Promedio y peor 5%."),
             ("bt", "Bluetooth hasta la TV",
@@ -327,6 +411,11 @@ class App(Gtk.Window):
                          f"mín. {fmt(lat['bt_rtt_min'])})"
                          if "bt_rtt" in lat else "— (sin conexión o midiendo)")
         r["rate"].set_text(str(lat.get("send_rate", 0)))
+        if "wifi_rtt" in lat:
+            r["wifi"].set_text(f"{fmt(lat['wifi_rtt'] / 2)}  (ida y vuelta {fmt(lat['wifi_rtt'])}, "
+                               f"picos {fmt(lat['wifi_rtt_p95'])})")
+        else:
+            r["wifi"].set_text("— (no se usa WiFi)")
         if "phone_est" in lat:
             r["pad"].set_text(r["pad"].get_text() + f"  + ~{lat['phone_est']:.0f} ms teléfono (estimado)")
         total = lat.get("total")
@@ -487,6 +576,7 @@ class App(Gtk.Window):
             set_class(self.status_lbl, c, c == cls)
 
         host = st.get("host")
+        self.wifi_warn.set_visible(bool(st.get("wifi_warning")))
         self.host_lbl.set_text(f"TV guardada: {host['name']}  ({host['addr']})" if host
                                else "TV guardada: ninguna")
         phone_mode = st.get("source") == "phone"
@@ -494,6 +584,8 @@ class App(Gtk.Window):
             self.pad_lbl.set_markup(f"Control: <b>{GLib.markup_escape_text(st['pad'])}</b> ✓")
         elif phone_mode:
             self.pad_lbl.set_markup("Control: <b>esperando al teléfono</b>")
+        elif st.get("source") == "app":
+            self.pad_lbl.set_markup("Control: <b>esperando a la app del teléfono</b>")
         else:
             self.pad_lbl.set_markup("Control: <b>no detectado</b> — conecta el Pro Controller por USB")
         if self.source_combo.get_active_id() != st.get("source", "usb"):
@@ -502,20 +594,52 @@ class App(Gtk.Window):
         hints = {
             "no_adb": "⚠ Falta instalar ADB. Ejecuta de nuevo el instalador de la app.",
             "no_device": "1) En el teléfono activa Opciones de desarrollador → <b>Depuración USB</b>.\n"
-                         "2) Conecta el teléfono a la laptop con un cable USB de datos.",
+                         "2) Conecta el teléfono a la laptop con un cable USB de datos.\n"
+                         "Para WiFi: con el cable puesto pulsa <b>Activar WiFi</b>. Si el teléfono "
+                         "se reinició, hay que repetirlo (conecta el cable un momento).",
             "unauthorized": "📱 Mira la pantalla del teléfono y pulsa <b>Permitir</b> "
                             "(marca «Permitir siempre desde este equipo»).",
-            "no_controller": f"📱 {GLib.markup_escape_text(ph.get('model', 'Teléfono'))} listo. Ahora empareja "
-                             "el Pro Controller con el teléfono: Ajustes → Bluetooth → mantén pulsado "
-                             "el botón SYNC del control.",
+            "no_controller": f"📱 {GLib.markup_escape_text(ph.get('model', 'Teléfono'))} listo. Ahora conecta "
+                             "un mando al teléfono: pon el teléfono en el Kishi, o empareja el Pro "
+                             "Controller (Ajustes → Bluetooth → botón SYNC del control).",
             "lost": "Se perdió el control o el teléfono; reintentando…",
-            "ok": ("✓ Control reservado: el teléfono ya no reacciona a sus botones. "
+            "ok": ("✓ Mando reservado: el teléfono ya no reacciona a sus botones. "
                    if ph.get("grabbed") else
-                   "⚠ El teléfono también recibe los botones del control. ")
-                  + "Deja el teléfono cargando. En este modo no hay vibración.",
+                   "⚠ El teléfono también recibe los botones del mando. ")
+                  + ("Conectado por <b>WiFi</b>. " if ph.get("transport") == "wifi"
+                     else "Conectado por <b>USB</b>. ")
+                  + "En este modo no hay vibración.",
         }
         self.phone_lbl.set_markup(f"<small>{hints.get(ph.get('state'), '')}</small>" if phone_mode else "")
-        self.phone_lbl.set_visible(phone_mode)
+        self.phone_box.set_visible(phone_mode)
+        app = st.get("app") or {}
+        app_mode = st["config"].get("source") == "app"
+        self.app_box.set_visible(app_mode)
+        self.app_code_lbl.set_markup(f"<big><b><tt>{app.get('code') or '------'}</tt></b></big>")
+        if app.get("connected"):
+            atext = f"✓ App conectada: {GLib.markup_escape_text(app.get('device') or '')} ({app.get('ip')})."
+        elif app.get("paired"):
+            atext = ("Abre la app <b>Xbox Bridge</b> en el teléfono (misma WiFi) y déjala en pantalla. "
+                     f"Emparejados: {GLib.markup_escape_text(', '.join(app['paired']))}.")
+        else:
+            atext = ("Instala la app <b>Xbox Bridge</b> en el teléfono, ábrela y escribe este código. "
+                     "La app debe quedar abierta en pantalla mientras juegas.")
+        self.app_lbl.set_markup(f"<small>{atext}</small>")
+        ctrls = ph.get("controllers") or []
+        want_ids = ["__auto__"] + ctrls
+        have_ids = [row[1] for row in self.phone_ctrl_combo.get_model()]
+        if have_ids != want_ids:
+            self.phone_ctrl_combo.remove_all()
+            self.phone_ctrl_combo.append("__auto__", "Automático (el primero)")
+            for name in ctrls:
+                self.phone_ctrl_combo.append(name, name)
+        sel = st["config"].get("phone_controller") or "__auto__"
+        if self.phone_ctrl_combo.get_active_id() != sel:
+            if not self.phone_ctrl_combo.set_active_id(sel):
+                self.phone_ctrl_combo.set_active_id("__auto__")
+        ip = st["config"].get("phone_wifi_ip") or ""
+        if not self.wifi_entry.has_focus() and self.wifi_entry.get_text() != ip:
+            self.wifi_entry.set_text(ip)
         self.rumble_chk.set_sensitive(not phone_mode)
 
         active, connected = st["active"], st["state"] == "connected"
@@ -532,8 +656,17 @@ class App(Gtk.Window):
         self.rumble_scale.set_value(cfg["rumble_strength"])
         self.rumble_scale.set_sensitive(cfg["rumble"])
 
+        profile = st.get("profile", "pro")
+        self.build_mapping_rows(profile)
+        self.presets_pro.set_visible(profile == "pro")
+        self.presets_xbox.set_visible(profile == "xbox")
+        self.map_title.set_markup(f"Mapeo de: <b>{GLib.markup_escape_text(PROFILES[profile]['name'])}</b>")
+        self.map_foot.set_text("Los sticks y la cruceta se envían tal cual."
+                               + (" Los gatillos LT/RT son analógicos y van siempre a LT/RT."
+                                  if profile == "xbox" else ""))
+        prof_map = cfg["mapping_xbox"] if profile == "xbox" else cfg["mapping"]
         for code, combo in self.map_combos.items():
-            want = cfg["mapping"].get(code, "NONE")
+            want = prof_map.get(code, "NONE")
             if combo.get_active_id() != want:
                 combo.set_active_id(want)
         pressed = set(st["pressed"])
